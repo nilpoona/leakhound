@@ -87,9 +87,49 @@ This format is compatible with existing tooling and outputs findings in the stan
 # Machine-readable JSON output to stdout
 leakhound --format=sarif ./...
 
-# Save SARIF output to file
-leakhound --format=sarif ./... > results.sarif
+# Save SARIF output to file (exit 3 means findings were written; see Exit codes)
+leakhound --format=sarif ./... > results.sarif || [ $? -eq 3 ]
 ```
+**JSON format (for scripts and AI agents)**
+```bash
+leakhound --format=json ./... | jq '.findings[] | select(.suppressed | not)'
+```
+stdout holds only the result document (`{"version": ..., "findings": [{"rule_id", "rule", "file", "line", "column", "message", "suppressed", "suppression_kind"}]}`; suppressed findings are included and flagged). Everything leakhound writes to stderr becomes JSON Lines, one object per line, distinguished by `type`:
+
+| type | Content |
+|------|---------|
+| `note` | Supplementary info, e.g. `{"type":"note","findings":3,"suppressed":1,"packages":2,...}` |
+| `warning` | Not a failure but worth knowing, e.g. a package that failed to load |
+| `next_command` | A follow-up command, ready to run as-is: `{"type":"next_command","description":...,"command":...}` |
+| `error` | The failure behind a non-zero exit, always the last line: `{"type":"error","code":"findings","exit_code":3,"message":...,"hint":...}` |
+
+`type`, `code` and `exit_code` are a stable contract; `message`, `description` and `hint` are prose for humans and may change.
+
+#### Exit codes
+Exit codes are grouped by whether re-running without changes can succeed, so CI and agents can branch on them without parsing text:
+
+| Exit | `code` | Meaning |
+|------|--------|---------|
+| 0 | — | No unsuppressed findings |
+| 1 | `internal` | Unexpected failure (a leakhound bug) |
+| 2 | `usage_error` | Invalid flags or arguments |
+| 3 | `findings` | Unsuppressed findings were reported |
+| 4 | `config_error` | Config file missing or invalid |
+| 5 | `load_error` | Packages failed to load or build (results may be incomplete; takes precedence over 3) |
+| 130 | `interrupted` | Interrupted by SIGINT/SIGTERM |
+
+The contract covers the default whole-program mode (including `--ssa`). `--single-package` delegates to the `go vet`-style driver and keeps its codes: 0 ok, 1 error, 3 findings.
+
+**CI: exit 3 when writing SARIF.** Findings make leakhound exit 3 in every format, including `--format=sarif`. If a later step uploads the SARIF file, let exit 3 through so that step still runs, while any other failure still stops the job:
+
+```bash
+leakhound --format=sarif ./... > results.sarif || [ $? -eq 3 ]
+```
+
+In GitHub Actions you can instead mark the analysis step `continue-on-error: true`, or run the upload step with `if: always()`.
+
+leakhound never reads stdin or prompts, so it is safe to run non-interactively. Suggested next commands never include a concrete `//noleak:` directive: whether a finding is a false positive is a judgment call, not something to copy and paste.
+
 SARIF (Static Analysis Results Interchange Format) is an industry-standard format for static analysis results. It integrates with:
 - GitHub Advanced Security (Code Scanning)
 - Visual Studio Code
