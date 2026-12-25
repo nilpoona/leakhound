@@ -77,10 +77,14 @@ By default leakhound runs in **whole-program mode**, loading the target packages
 
 **Text format (default)**
 ```bash
-# Human-readable output to stderr
+# Findings to stdout; summary, hints and errors to stderr
 leakhound ./...
+
+# Findings are plain lines on stdout, so they pipe and redirect directly
+leakhound ./... | grep LH0006
+leakhound ./... > findings.txt
 ```
-This format is compatible with existing tooling and outputs findings in the standard format: `/path/to/file.go:line:col: message`
+Findings use the standard `/path/to/file.go:line:col: message [RULE_ID]` format, one per line on stdout. The summary, next-command suggestions, warnings and errors go to stderr. `--single-package` is the exception: it uses the `go vet`-style driver, which prints findings to stderr.
 
 **SARIF format (v2.1.0)**
 ```bash
@@ -128,7 +132,7 @@ leakhound --format=sarif ./... > results.sarif || [ $? -eq 3 ]
 
 In GitHub Actions you can instead mark the analysis step `continue-on-error: true`, or run the upload step with `if: always()`.
 
-leakhound never reads stdin or prompts, so it is safe to run non-interactively. Suggested next commands never include a concrete `//noleak:` directive: whether a finding is a false positive is a judgment call, not something to copy and paste.
+leakhound never reads stdin or prompts, so it is safe to run non-interactively. Progress lines ("Loading packages...") appear only when stderr is a terminal, so CI logs and agent transcripts stay clean. When a config file is read, implicitly or via `--config`, leakhound says so (`Using config .leakhound.yaml`). Suggested next commands never include a concrete `//noleak:` directive: whether a finding is a false positive is a judgment call, not something to copy and paste.
 
 SARIF (Static Analysis Results Interchange Format) is an industry-standard format for static analysis results. It integrates with:
 - GitHub Advanced Security (Code Scanning)

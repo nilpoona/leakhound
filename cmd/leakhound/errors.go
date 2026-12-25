@@ -41,7 +41,15 @@ type cliError struct {
 	ExitCode int
 	Message  string
 	Hint     string
+	// ShowUsage asks text mode to print the concise usage before the error
+	// (clig.dev: show concise help when required arguments are missing).
+	ShowUsage bool
 }
+
+const (
+	docsURL   = "https://github.com/nilpoona/leakhound#readme"
+	issuesURL = "https://github.com/nilpoona/leakhound/issues"
+)
 
 func (e *cliError) Error() string { return e.Message }
 

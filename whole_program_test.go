@@ -1,9 +1,11 @@
 package leakhound_test
 
 import (
+	"fmt"
 	"go/token"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
@@ -181,4 +183,53 @@ func itoa(n int) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+// TestWholeProgramPackageOrderIndependent guards against findings depending
+// on the order packages are handed to the collector. Facts about a callee in
+// another package (here: which return position of secret.GetPasswordAndErr is
+// sensitive) must be available when the caller is collected, whatever order
+// packages.Load and map iteration produce.
+func TestWholeProgramPackageOrderIndependent(t *testing.T) {
+	dir, err := filepath.Abs("testdata/crosspkgflow")
+	if err != nil {
+		t.Fatalf("abs path: %v", err)
+	}
+
+	run := func(reverse bool) []string {
+		cfg := &packages.Config{
+			Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
+				packages.NeedImports | packages.NeedDeps | packages.NeedTypes |
+				packages.NeedTypesSizes | packages.NeedSyntax | packages.NeedTypesInfo,
+			Dir:  dir,
+			Fset: token.NewFileSet(),
+		}
+		roots, err := packages.Load(cfg, "./...")
+		if err != nil {
+			t.Fatalf("packages.Load: %v", err)
+		}
+		all := flattenForTest(roots)
+		// Callers first (app before secret) is the order that used to drop the
+		// multi-value-return finding; the reverse is the order that worked.
+		sort.Slice(all, func(i, j int) bool {
+			if reverse {
+				return all[i].PkgPath > all[j].PkgPath
+			}
+			return all[i].PkgPath < all[j].PkgPath
+		})
+		wp := detector.NewWholeProgramCollector(detector.NewWorldView(cfg.Fset, all), &config.Config{})
+		wp.Collect()
+		var out []string
+		for _, f := range wp.Analyze() {
+			pos := cfg.Fset.Position(f.Pos)
+			out = append(out, fmt.Sprintf("%s:%d:%d %s", filepath.Base(pos.Filename), pos.Line, pos.Column, f.SARIFRuleID()))
+		}
+		return out
+	}
+
+	callersFirst, depsFirst := run(false), run(true)
+	if strings.Join(callersFirst, "\n") != strings.Join(depsFirst, "\n") {
+		t.Errorf("findings depend on package order:\ncallers first:\n  %s\ndeps first:\n  %s",
+			strings.Join(callersFirst, "\n  "), strings.Join(depsFirst, "\n  "))
+	}
 }

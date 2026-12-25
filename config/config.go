@@ -14,7 +14,7 @@ import (
 
 const (
 	// defaultConfigFile is the default configuration file name
-	defaultConfigFile = ".leakhound.yaml"
+	defaultConfigFile = DefaultConfigFile
 
 	// maxConfigSize is the maximum allowed configuration file size (1MB)
 	maxConfigSize = 1 * 1024 * 1024
@@ -265,3 +265,7 @@ func validateReceiver(receiver string) error {
 
 	return nil
 }
+
+// DefaultConfigFile is the config file LoadConfig reads when no path is given
+// and the file exists in the working directory.
+const DefaultConfigFile = ".leakhound.yaml"
