@@ -43,7 +43,7 @@ Examples:
 
 Flags:
   --format=text|json|sarif  Output format (default: text)
-                              text:  findings and messages on stderr
+                              text:  findings on stdout, messages on stderr
                               json:  findings as one JSON document on stdout;
                                      stderr is JSON Lines (type: note, warning,
                                      next_command, error)
@@ -376,7 +376,7 @@ func analyze(ctx context.Context, opts *options, stdout io.Writer, em emitter) i
 				continue
 			}
 			pos := pkgCfg.Fset.Position(f.Pos)
-			em.finding(relPath(workDir, pos.Filename), pos.Line, pos.Column, f.Message, f.SARIFRuleID())
+			writeTextFinding(stdout, relPath(workDir, pos.Filename), pos.Line, pos.Column, f.Message, f.SARIFRuleID())
 		}
 	}
 

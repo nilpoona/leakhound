@@ -177,13 +177,14 @@ func TestRunTextFindings(t *testing.T) {
 	if code != exitFindings {
 		t.Fatalf("exit = %d, want %d; stderr=%s", code, exitFindings, stderr)
 	}
-	if stdout != "" {
-		t.Errorf("text mode must not write to stdout, got %q", stdout)
+	// Findings are the primary output: stdout holds exactly the finding
+	// lines, and nothing else (clig.dev: primary output to stdout).
+	findingRE := regexp.MustCompile(`^\./app/app\.go:11:\d+: .+ \[LH0004\]\n$`)
+	if !findingRE.MatchString(stdout) {
+		t.Errorf("stdout should be exactly one path:line:col: message [RULE_ID] line, got %q", stdout)
 	}
-
-	findingRE := regexp.MustCompile(`(?m)^\./app/app\.go:11:\d+: .+ \[LH0004\]$`)
-	if !findingRE.MatchString(stderr) {
-		t.Errorf("finding line not in path:line:col: message [RULE_ID] form:\n%s", stderr)
+	if strings.Contains(stderr, "[LH0004]") {
+		t.Errorf("finding lines must not be duplicated on stderr:\n%s", stderr)
 	}
 	for _, want := range []string{
 		"1 finding(s) in 1 package(s).",
@@ -210,12 +211,12 @@ func TestRunTextFindings(t *testing.T) {
 func TestRunAllSuppressedInline(t *testing.T) {
 	leakyModule(t, " //noleak:LH0004", nil)
 
-	code, _, stderr := runCLI(t, "./...")
+	code, stdout, stderr := runCLI(t, "./...")
 	if code != exitOK {
 		t.Fatalf("exit = %d, want %d; stderr=%s", code, exitOK, stderr)
 	}
-	if strings.Contains(stderr, "[LH0004]") {
-		t.Errorf("suppressed finding must not be printed in text mode:\n%s", stderr)
+	if stdout != "" || strings.Contains(stderr, "[LH0004]") {
+		t.Errorf("suppressed finding must not be printed in text mode: stdout=%q\n%s", stdout, stderr)
 	}
 	if !strings.Contains(stderr, "0 finding(s) in 1 package(s) (1 suppressed).") {
 		t.Errorf("summary should count the suppressed finding:\n%s", stderr)
@@ -224,7 +225,7 @@ func TestRunAllSuppressedInline(t *testing.T) {
 		t.Errorf("no next commands expected when nothing is reported:\n%s", stderr)
 	}
 
-	code, stdout, stderr := runCLI(t, "--format=json", "./...")
+	code, stdout, stderr = runCLI(t, "--format=json", "./...")
 	if code != exitOK {
 		t.Fatalf("json exit = %d, want %d; stderr=%s", code, exitOK, stderr)
 	}

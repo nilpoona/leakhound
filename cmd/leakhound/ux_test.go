@@ -171,11 +171,13 @@ func TestAnalyzeEmitsProgressOnTerminal(t *testing.T) {
 	if perr != nil {
 		t.Fatal(perr)
 	}
-	var stdout, stderr bytes.Buffer
-	if code := analyze(context.Background(), opts, &stdout, newEmitter(formatText, &stderr, true)); code != exitFindings {
-		t.Fatalf("exit = %d, want %d; stderr=%s", code, exitFindings, stderr.String())
+	// One buffer for both streams, as a terminal shows them, so the
+	// interleaving order of progress (stderr) and findings (stdout) is visible.
+	var both bytes.Buffer
+	if code := analyze(context.Background(), opts, &both, newEmitter(formatText, &both, true)); code != exitFindings {
+		t.Fatalf("exit = %d, want %d; output=%s", code, exitFindings, both.String())
 	}
-	out := stderr.String()
+	out := both.String()
 	order := []string{"Loading packages...\n", "Analyzing ", "[LH0004]", "1 finding(s)"}
 	last := -1
 	for _, want := range order {

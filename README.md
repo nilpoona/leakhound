@@ -77,10 +77,14 @@ By default leakhound runs in **whole-program mode**, loading the target packages
 
 **Text format (default)**
 ```bash
-# Human-readable output to stderr
+# Findings to stdout; summary, hints and errors to stderr
 leakhound ./...
+
+# Findings are plain lines on stdout, so they pipe and redirect directly
+leakhound ./... | grep LH0006
+leakhound ./... > findings.txt
 ```
-This format is compatible with existing tooling and outputs findings in the standard format: `/path/to/file.go:line:col: message`
+Findings use the standard `/path/to/file.go:line:col: message [RULE_ID]` format, one per line on stdout. The summary, next-command suggestions, warnings and errors go to stderr. `--single-package` is the exception: it uses the `go vet`-style driver, which prints findings to stderr.
 
 **SARIF format (v2.1.0)**
 ```bash

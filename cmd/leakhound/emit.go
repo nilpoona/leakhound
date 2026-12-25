@@ -12,7 +12,8 @@ import (
 	"unicode"
 )
 
-// emitter writes everything leakhound says on stderr. In text mode it is
+// emitter writes everything leakhound says on stderr: messages, never
+// results (findings go to stdout, see writeTextFinding). In text mode it is
 // prose for humans; in JSON mode every line is a standalone JSON object
 // (JSON Lines) distinguished by its "type" field:
 //
@@ -21,7 +22,6 @@ import (
 //	next_command  a suggested follow-up command, ready to run as-is
 //	error         the failure that determined the exit code (always last)
 type emitter interface {
-	finding(path string, line, col int, message, ruleID string)
 	note(message string, fields map[string]any)
 	warning(code, message string)
 	nextCommand(description, command string)
@@ -65,8 +65,11 @@ func (t *textEmitter) progress(message string) {
 	}
 }
 
-func (t *textEmitter) finding(path string, line, col int, message, ruleID string) {
-	fmt.Fprintf(t.w, "%s:%d:%d: %s [%s]\n", sanitize(path), line, col, sanitize(message), ruleID)
+// writeTextFinding writes one text-mode finding to stdout. Findings are
+// leakhound's primary output, so they go to stdout (clig.dev) where they can
+// be piped; summaries, hints and errors stay on stderr.
+func writeTextFinding(w io.Writer, path string, line, col int, message, ruleID string) {
+	fmt.Fprintf(w, "%s:%d:%d: %s [%s]\n", sanitize(path), line, col, sanitize(message), ruleID)
 }
 
 func (t *textEmitter) note(message string, _ map[string]any) {
@@ -111,10 +114,6 @@ func (j *jsonEmitter) write(v map[string]any) {
 	}
 	j.w.Write(append(b, '\n'))
 }
-
-// finding is a no-op in JSON mode: findings go to stdout as a single
-// document so the result stream stays pipeable into jq.
-func (j *jsonEmitter) finding(string, int, int, string, string) {}
 
 func (j *jsonEmitter) note(message string, fields map[string]any) {
 	v := map[string]any{"type": "note", "message": message}
