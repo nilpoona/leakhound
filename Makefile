@@ -1,7 +1,7 @@
 .PHONY: build test install clean
 
 build:
-	go build -o bin/leakhound cmd/leakhound/main.go
+	go build -o bin/leakhound ./cmd/leakhound
 
 test:
 	go test -race -cover -v ./...
@@ -14,5 +14,7 @@ clean:
 
 all: build plugin
 
+# testdata/ is skipped by ./... patterns, so run inside the example module.
+# Exit 3 (findings) is the expected outcome here.
 example: build
-	./bin/leakhound ./testdata/...
+	cd testdata/crosspkgflow && ../../bin/leakhound ./... || [ $$? -eq 3 ]

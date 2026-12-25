@@ -1,13 +1,19 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/token"
+	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
-	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/nilpoona/leakhound"
 	"github.com/nilpoona/leakhound/config"
@@ -19,157 +25,252 @@ import (
 	"golang.org/x/tools/go/ssa/ssautil"
 )
 
-// CLI entry point. The default driver is now the whole-program loader
-// (packages.Load with NeedDeps) so cross-package data flow can resolve
-// callee bodies in other packages. The legacy per-package driver based on
-// singlechecker.Main is retained behind --single-package for compatibility
-// with `go vet`-style integrations and for diagnosing differences during
-// the SSA migration discussed in the design doc §7.
+const (
+	formatText  = "text"
+	formatJSON  = "json"
+	formatSARIF = "sarif"
+)
+
+const usageText = `leakhound detects struct fields tagged sensitive:"true" that reach logging calls.
+
+Usage:
+  leakhound [flags] <package patterns>
+
+Examples:
+  leakhound ./...
+  leakhound --format=json ./... | jq '.findings[]'
+  leakhound --format=sarif ./... > leakhound.sarif
+
+Flags:
+  --format=text|json|sarif  Output format (default: text)
+                              text:  findings and messages on stderr
+                              json:  findings as one JSON document on stdout;
+                                     stderr is JSON Lines (type: note, warning,
+                                     next_command, error)
+                              sarif: SARIF v2.1.0 on stdout
+  --config=PATH             Config file (default: .leakhound.yaml if present)
+  --ssa                     Use the SSA-based analyzer (experimental)
+  --single-package          Per-package driver (go vet style; no cross-package
+                            tracking; text and sarif only)
+  --version                 Print version and exit
+  -h, --help                Show this help
+
+leakhound never reads stdin and never prompts.
+
+Exit codes (stable; branch on these, not on message text).
+Not covered: --single-package, which keeps go vet's codes (0 ok, 1 error,
+3 findings).
+
+  0    no unsuppressed findings
+  1    internal       unexpected failure
+  2    usage_error    invalid flags or arguments
+  3    findings       unsuppressed findings were reported
+  4    config_error   config file missing or invalid
+  5    load_error     packages failed to load or matched nothing
+  130  interrupted    interrupted by signal
+
+Suppress a finding you have confirmed is safe with //noleak:<RULE_ID> on the
+same line or the line above it.
+`
+
+type options struct {
+	format        string
+	configPath    string
+	ssa           bool
+	singlePackage bool
+	version       bool
+	help          bool
+	patterns      []string
+}
+
 func main() {
-	args := os.Args[1:]
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
 
-	singlePackage := false
-	ssaMode := false
-	format := "text"
-	configPath := ""
-	rest := make([]string, 0, len(args))
+// run is the testable CLI body. It returns the process exit code.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	opts, perr := parseArgs(args)
 
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		switch {
-		case a == "--single-package" || a == "-single-package":
-			singlePackage = true
-		case a == "--ssa" || a == "-ssa":
-			ssaMode = true
-		case a == "--format=sarif" || a == "-format=sarif":
-			format = "sarif"
-		case a == "--format=text" || a == "-format=text":
-			format = "text"
-		case a == "--format" || a == "-format":
-			if i+1 < len(args) {
-				format = args[i+1]
-				i++
-			}
-		case strings.HasPrefix(a, "--config="):
-			configPath = strings.TrimPrefix(a, "--config=")
-		case strings.HasPrefix(a, "-config="):
-			configPath = strings.TrimPrefix(a, "-config=")
-		case a == "--config" || a == "-config":
-			if i+1 < len(args) {
-				configPath = args[i+1]
-				i++
-			}
-		default:
-			rest = append(rest, a)
+	// Pick the stderr format as early as possible so even usage errors are
+	// structured when the caller asked for JSON.
+	format := formatText
+	if opts != nil {
+		format = opts.format
+	} else if wantsJSON(args) {
+		format = formatJSON
+	}
+	em := newEmitter(format, stderr)
+
+	if perr != nil {
+		em.error(perr)
+		return perr.ExitCode
+	}
+	if opts.help {
+		fmt.Fprint(stdout, usageText)
+		return exitOK
+	}
+	if opts.version {
+		if opts.format == formatJSON {
+			json.NewEncoder(stdout).Encode(map[string]string{"version": sarif.Version})
+		} else {
+			fmt.Fprintf(stdout, "leakhound %s\n", sarif.Version)
 		}
+		return exitOK
 	}
 
-	if singlePackage {
-		// Restore the original argv (minus --single-package and --ssa) so the standard
-		// driver parses --format / --config itself.
-		os.Args = append([]string{os.Args[0]}, filterArgs(args, "--single-package", "-single-package", "--ssa", "-ssa")...)
+	if opts.singlePackage {
+		// singlechecker owns flag parsing, output and os.Exit in this mode, and
+		// never looks at ctx: restore Go's default kill-on-signal behaviour so
+		// Ctrl-C still stops it.
+		signal.Reset(os.Interrupt, syscall.SIGTERM)
+		os.Args = append([]string{os.Args[0], "-format=" + opts.format}, opts.singleCheckerArgs()...)
 		singlechecker.Main(leakhound.Analyzer)
-		return
+		return exitOK
 	}
 
-	if len(rest) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: leakhound [--format=text|sarif] [--config=PATH] [--single-package] [--ssa] <package patterns>")
-		os.Exit(1)
+	// The analysis goroutine may outlive run after an interrupt. Route its
+	// output through gates that are closed before "interrupted" is written,
+	// so that error line really is the last thing on stderr.
+	outGate, errGate := &gatedWriter{w: stdout}, &gatedWriter{w: stderr}
+	em = newEmitter(format, errGate)
+	interrupted := func() int {
+		outGate.close()
+		errGate.close()
+		newEmitter(format, stderr).error(&cliError{
+			Code: codeInterrupted, ExitCode: exitInterrupted, Message: "interrupted",
+			Hint: "Re-run the same command to analyze again.",
+		})
+		return exitInterrupted
 	}
 
-	if ssaMode {
-		if err := runSSA(rest, format, configPath); err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			os.Exit(1)
+	type result struct{ code int }
+	done := make(chan result, 1)
+	analyzeFn := analyzeFunc // read once: the goroutine may outlive run on interrupt
+	go func() {
+		// A panic would otherwise exit with Go's default status 2, which
+		// collides with usage_error in the exit-code contract.
+		defer func() {
+			if r := recover(); r != nil {
+				done <- result{fail(em, &cliError{
+					Code: codeInternal, ExitCode: exitInternal,
+					Message: fmt.Sprintf("analyzer panicked: %v", r),
+					Hint:    "This is a leakhound bug. Please report it with the input that triggers it.",
+				})}
+			}
+		}()
+		done <- result{analyzeFn(ctx, opts, outGate, em)}
+	}()
+
+	select {
+	case r := <-done:
+		// select picks randomly when both are ready; a cancelled context
+		// always wins so the exit code is deterministic.
+		if r.code == exitInterrupted || ctx.Err() != nil {
+			return interrupted()
 		}
-		return
-	}
-
-	if err := runWholeProgram(rest, format, configPath); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
+		return r.code
+	case <-ctx.Done():
+		return interrupted()
 	}
 }
 
-func filterArgs(args []string, drop ...string) []string {
-	out := make([]string, 0, len(args))
-	for _, a := range args {
-		if slices.Contains(drop, a) {
-			continue
-		}
-		out = append(out, a)
+func (o *options) singleCheckerArgs() []string {
+	var out []string
+	if o.configPath != "" {
+		out = append(out, "-config="+o.configPath)
 	}
-	return out
+	return append(out, o.patterns...)
 }
 
-func runWholeProgram(patterns []string, format, configPath string) error {
-	workDir, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("failed to get working directory: %w", err)
-	}
-
-	cfg, err := config.LoadConfig(configPath)
-	if err != nil {
-		return err
-	}
-
-	pkgCfg := &packages.Config{
-		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
-			packages.NeedImports | packages.NeedDeps | packages.NeedTypes |
-			packages.NeedTypesSizes | packages.NeedSyntax | packages.NeedTypesInfo,
-		Tests: false,
-		Dir:   workDir,
-		Fset:  token.NewFileSet(),
-	}
-
-	pkgs, err := packages.Load(pkgCfg, patterns...)
-	if err != nil {
-		return fmt.Errorf("failed to load packages: %w", err)
-	}
-
-	// Surface load errors but continue with whatever loaded successfully —
-	// matches staticcheck/gosec behavior for partial successes.
-	for _, pkg := range pkgs {
-		for _, perr := range pkg.Errors {
-			fmt.Fprintf(os.Stderr, "%v\n", perr)
+func wantsJSON(args []string) bool {
+	for i, a := range args {
+		if a == "--format=json" || a == "-format=json" {
+			return true
+		}
+		if (a == "--format" || a == "-format") && i+1 < len(args) && args[i+1] == "json" {
+			return true
 		}
 	}
+	return false
+}
 
-	allPkgs := flattenWithDeps(pkgs)
+// parseArgs parses flags interspersed with package patterns (both
+// `leakhound --ssa ./...` and `leakhound ./... --ssa` work). Unknown flags
+// are usage errors rather than being silently treated as patterns.
+func parseArgs(args []string) (*options, *cliError) {
+	opts := &options{}
+	fs := flag.NewFlagSet("leakhound", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&opts.format, "format", formatText, "")
+	fs.StringVar(&opts.configPath, "config", "", "")
+	fs.BoolVar(&opts.ssa, "ssa", false, "")
+	fs.BoolVar(&opts.singlePackage, "single-package", false, "")
+	fs.BoolVar(&opts.version, "version", false, "")
 
-	world := detector.NewWorldView(pkgCfg.Fset, allPkgs)
-	wp := detector.NewWholeProgramCollector(world, &cfg)
-	wp.Collect()
-	findings := wp.Analyze()
+	rest := args
+	for {
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				opts.help = true
+				return opts, nil
+			}
+			return nil, usageError("", "%v", err)
+		}
+		remaining := fs.Args()
+		consumed := len(rest) - len(remaining)
+		if consumed > 0 && rest[consumed-1] == "--" {
+			opts.patterns = append(opts.patterns, remaining...)
+			break
+		}
+		if len(remaining) == 0 {
+			break
+		}
+		opts.patterns = append(opts.patterns, remaining[0])
+		rest = remaining[1:]
+	}
 
-	filter := &detector.SuppressionFilter{}
-	filter.Build(collectFiles(allPkgs), pkgCfg.Fset)
-	findings = filter.Apply(findings, pkgCfg.Fset, &cfg)
-
-	switch format {
-	case "sarif":
-		rep := sarif.NewAggregatingReporter(workDir)
-		rep.AddFindings(findings, pkgCfg.Fset)
-		return rep.Report(os.Stdout)
+	switch opts.format {
+	case formatText, formatJSON, formatSARIF:
 	default:
-		emitText(findings, pkgCfg.Fset, workDir)
-		return nil
+		return nil, usageError("Use one of: --format=text, --format=json, --format=sarif.",
+			"unknown output format %q", opts.format)
 	}
+	if opts.help || opts.version {
+		return opts, nil
+	}
+	if opts.singlePackage && opts.ssa {
+		return nil, usageError("Drop one of the two flags.", "--single-package and --ssa cannot be combined")
+	}
+	if opts.singlePackage && opts.format == formatJSON {
+		return nil, usageError("Use --format=text or --format=sarif with --single-package, or drop --single-package.",
+			"--format=json is not supported with --single-package")
+	}
+	if len(opts.patterns) == 0 {
+		return nil, usageError("Pass at least one package pattern, e.g. 'leakhound ./...'.", "no package patterns given")
+	}
+	return opts, nil
 }
 
-// runSSA performs SSA-based whole-program analysis.
-func runSSA(patterns []string, format, configPath string) error {
+// analyzeFunc is the analysis entry point used by run; tests replace it to
+// exercise panic recovery and interruption deterministically.
+var analyzeFunc = analyze
+
+// analyze runs whole-program (AST or SSA) analysis and reports the result.
+func analyze(ctx context.Context, opts *options, stdout io.Writer, em emitter) int {
 	workDir, err := os.Getwd()
 	if err != nil {
-		return fmt.Errorf("failed to get working directory: %w", err)
+		return fail(em, internalError("failed to get working directory: %v", err))
 	}
 
-	cfg, err := config.LoadConfig(configPath)
+	cfg, err := config.LoadConfig(opts.configPath)
 	if err != nil {
-		return err
+		return fail(em, configError(err))
 	}
 
 	pkgCfg := &packages.Config{
+		Context: ctx,
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
 			packages.NeedImports | packages.NeedDeps | packages.NeedTypes |
 			packages.NeedTypesSizes | packages.NeedSyntax | packages.NeedTypesInfo,
@@ -178,57 +279,224 @@ func runSSA(patterns []string, format, configPath string) error {
 		Fset:  token.NewFileSet(),
 	}
 
-	pkgs, err := packages.Load(pkgCfg, patterns...)
+	pkgs, err := packages.Load(pkgCfg, opts.patterns...)
+	// Cancellation surfaces as load failures; report it as an interrupt
+	// (run writes the error line) rather than as load_error.
+	if ctx.Err() != nil {
+		return exitInterrupted
+	}
 	if err != nil {
-		return fmt.Errorf("failed to load packages: %w", err)
+		return fail(em, &cliError{
+			Code: codeLoad, ExitCode: exitLoad,
+			Message: fmt.Sprintf("failed to load packages: %v", err),
+			Hint:    "Run 'go list " + quoteAll(opts.patterns) + "' to see why the patterns do not load.",
+		})
+	}
+	if len(pkgs) == 0 {
+		return fail(em, &cliError{
+			Code: codeLoad, ExitCode: exitLoad,
+			Message: fmt.Sprintf("package patterns matched no packages: %s", strings.Join(opts.patterns, " ")),
+			Hint:    "Check the patterns relative to the current directory, e.g. 'leakhound ./...'.",
+		})
 	}
 
 	// Surface load errors but continue with whatever loaded successfully
+	// (matches staticcheck/gosec). The run still exits with load_error so a
+	// partial analysis is never mistaken for a clean one.
+	loadErrors := 0
 	for _, pkg := range pkgs {
 		for _, perr := range pkg.Errors {
-			fmt.Fprintf(os.Stderr, "%v\n", perr)
+			loadErrors++
+			em.warning("package_load_error", perr.Error())
 		}
 	}
 
 	allPkgs := flattenWithDeps(pkgs)
 
-	// Build SSA program
-	prog, ssaPkgs := ssautil.AllPackages(allPkgs, 0)
-	prog.Build()
-
-	if len(ssaPkgs) == 0 {
-		return fmt.Errorf("no SSA packages built")
-	}
-
-	// Run SSA analysis
-	analyzer := ssa.NewSSAAnalyzer(prog, pkgCfg.Fset)
-	analyzer.Analyze()
-
-	// Convert SSA findings to detector findings
-	ssaFindings := analyzer.GetFindings()
-	findings := make([]detector.Finding, len(ssaFindings))
-	for i, sf := range ssaFindings {
-		findings[i] = detector.Finding{
-			Pos:     sf.Pos,
-			Message: sf.Message,
-			RuleID:  sf.RuleID,
+	var findings []detector.Finding
+	if opts.ssa {
+		findings, err = analyzeSSA(allPkgs, pkgCfg.Fset)
+		if err != nil {
+			return fail(em, internalError("%v", err))
 		}
+	} else {
+		world := detector.NewWorldView(pkgCfg.Fset, allPkgs)
+		wp := detector.NewWholeProgramCollector(world, &cfg)
+		wp.Collect()
+		findings = wp.Analyze()
 	}
 
-	// Apply suppressions
 	filter := &detector.SuppressionFilter{}
 	filter.Build(collectFiles(allPkgs), pkgCfg.Fset)
 	findings = filter.Apply(findings, pkgCfg.Fset, &cfg)
 
-	switch format {
-	case "sarif":
+	reported, suppressed := countFindings(findings)
+
+	switch opts.format {
+	case formatSARIF:
 		rep := sarif.NewAggregatingReporter(workDir)
 		rep.AddFindings(findings, pkgCfg.Fset)
-		return rep.Report(os.Stdout)
+		if err := rep.Report(stdout); err != nil {
+			return fail(em, internalError("failed to write SARIF: %v", err))
+		}
+	case formatJSON:
+		if err := writeJSON(stdout, findings, pkgCfg.Fset, workDir); err != nil {
+			return fail(em, internalError("failed to write JSON: %v", err))
+		}
 	default:
-		emitText(findings, pkgCfg.Fset, workDir)
-		return nil
+		for _, f := range findings {
+			if f.Suppressed {
+				continue
+			}
+			pos := pkgCfg.Fset.Position(f.Pos)
+			em.finding(relPath(workDir, pos.Filename), pos.Line, pos.Column, f.Message, f.SARIFRuleID())
+		}
 	}
+
+	em.note(summaryMessage(reported, suppressed, len(pkgs)), map[string]any{
+		"findings": reported, "suppressed": suppressed, "packages": len(pkgs),
+	})
+
+	if reported > 0 {
+		em.note("If a finding is a confirmed false positive, add //noleak:<RULE_ID> on the same line or the line above it.", nil)
+		if opts.format != formatSARIF {
+			em.nextCommand("Save the results as SARIF for code scanning:",
+				opts.command(formatSARIF)+" > leakhound.sarif")
+		}
+		em.nextCommand("Re-run after fixing to confirm:", opts.command(opts.format))
+	}
+
+	if loadErrors > 0 {
+		return fail(em, &cliError{
+			Code: codeLoad, ExitCode: exitLoad,
+			Message: fmt.Sprintf("%d package load error(s); results may be incomplete", loadErrors),
+			Hint:    "Fix the build first; 'go build " + quoteAll(opts.patterns) + "' shows the errors.",
+		})
+	}
+	if reported > 0 {
+		return fail(em, &cliError{
+			Code: codeFindings, ExitCode: exitFindings,
+			Message: fmt.Sprintf("%d unsuppressed finding(s)", reported),
+			Hint:    "Stop logging the sensitive values, or suppress confirmed false positives with //noleak:<RULE_ID>.",
+		})
+	}
+	return exitOK
+}
+
+func fail(em emitter, e *cliError) int {
+	em.error(e)
+	return e.ExitCode
+}
+
+// command rebuilds the current invocation with the given format, quoted so
+// it can be copied and run verbatim.
+func (o *options) command(format string) string {
+	parts := []string{"leakhound"}
+	if format != formatText {
+		parts = append(parts, "--format="+format)
+	}
+	if o.configPath != "" {
+		parts = append(parts, shellQuote("--config="+o.configPath))
+	}
+	if o.ssa {
+		parts = append(parts, "--ssa")
+	}
+	return strings.Join(parts, " ") + " " + quoteAll(o.patterns)
+}
+
+func quoteAll(ss []string) string {
+	q := make([]string, len(ss))
+	for i, s := range ss {
+		q[i] = shellQuote(s)
+	}
+	return strings.Join(q, " ")
+}
+
+func summaryMessage(reported, suppressed, pkgs int) string {
+	msg := fmt.Sprintf("%d finding(s) in %d package(s)", reported, pkgs)
+	if suppressed > 0 {
+		msg += fmt.Sprintf(" (%d suppressed)", suppressed)
+	}
+	return msg + "."
+}
+
+func countFindings(findings []detector.Finding) (reported, suppressed int) {
+	for _, f := range findings {
+		if f.Suppressed {
+			suppressed++
+		} else {
+			reported++
+		}
+	}
+	return reported, suppressed
+}
+
+type jsonFinding struct {
+	RuleID          string `json:"rule_id"`
+	Rule            string `json:"rule"`
+	File            string `json:"file"`
+	Line            int    `json:"line"`
+	Column          int    `json:"column"`
+	Message         string `json:"message"`
+	Suppressed      bool   `json:"suppressed"`
+	SuppressionKind string `json:"suppression_kind,omitempty"`
+}
+
+type jsonResult struct {
+	Version  string        `json:"version"`
+	Findings []jsonFinding `json:"findings"`
+}
+
+// writeJSON emits all findings (suppressed ones included and flagged, as in
+// SARIF) as one JSON document.
+func writeJSON(w io.Writer, findings []detector.Finding, fs *token.FileSet, workDir string) error {
+	out := jsonResult{Version: sarif.Version, Findings: make([]jsonFinding, 0, len(findings))}
+	for _, f := range findings {
+		pos := fs.Position(f.Pos)
+		out.Findings = append(out.Findings, jsonFinding{
+			RuleID:          f.SARIFRuleID(),
+			Rule:            f.RuleID,
+			File:            relPath(workDir, pos.Filename),
+			Line:            pos.Line,
+			Column:          pos.Column,
+			Message:         f.Message,
+			Suppressed:      f.Suppressed,
+			SuppressionKind: f.SuppressionKind,
+		})
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(out)
+}
+
+func relPath(workDir, path string) string {
+	if rel, err := filepath.Rel(workDir, path); err == nil && !strings.HasPrefix(rel, "..") {
+		return "./" + filepath.ToSlash(rel)
+	}
+	return path
+}
+
+// analyzeSSA performs SSA-based whole-program analysis.
+func analyzeSSA(allPkgs []*packages.Package, fs *token.FileSet) ([]detector.Finding, error) {
+	prog, ssaPkgs := ssautil.AllPackages(allPkgs, 0)
+	// Build packages on this goroutine rather than via prog.Build(), which
+	// fans out to goroutines whose panics cannot be recovered by the caller.
+	for _, p := range prog.AllPackages() {
+		p.Build()
+	}
+	if len(ssaPkgs) == 0 {
+		return nil, fmt.Errorf("no SSA packages built")
+	}
+
+	analyzer := ssa.NewSSAAnalyzer(prog, fs)
+	analyzer.Analyze()
+
+	ssaFindings := analyzer.GetFindings()
+	findings := make([]detector.Finding, len(ssaFindings))
+	for i, sf := range ssaFindings {
+		findings[i] = detector.Finding{Pos: sf.Pos, Message: sf.Message, RuleID: sf.RuleID}
+	}
+	return findings, nil
 }
 
 // flattenWithDeps returns the input packages plus all transitively imported
@@ -279,21 +547,4 @@ func collectFiles(pkgs []*packages.Package) []*ast.File {
 		out = append(out, p.Syntax...)
 	}
 	return out
-}
-
-// emitText writes findings to stderr in the per-line format used by the
-// per-package singlechecker mode, so existing tooling and the user-visible
-// rule-ID suffix stay unchanged.
-func emitText(findings []detector.Finding, fset *token.FileSet, workDir string) {
-	for _, f := range findings {
-		if f.Suppressed {
-			continue
-		}
-		pos := fset.Position(f.Pos)
-		path := pos.Filename
-		if rel, err := filepath.Rel(workDir, path); err == nil && !strings.HasPrefix(rel, "..") {
-			path = "./" + filepath.ToSlash(rel)
-		}
-		fmt.Fprintf(os.Stderr, "%s:%d:%d: %s [%s]\n", path, pos.Line, pos.Column, f.Message, f.SARIFRuleID())
-	}
 }
