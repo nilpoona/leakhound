@@ -66,7 +66,13 @@ func (wp *WholeProgramCollector) CallGraph() *CallGraph { return wp.graph }
 // cross-package data flow propagation.
 func (wp *WholeProgramCollector) Collect() {
 	// Phase 1: collect facts per package into shared world state.
-	for _, pkg := range wp.world.Packages {
+	//
+	// Packages are visited dependencies-first. Per-package collection reads
+	// facts about callees in other packages (e.g. which positions of a
+	// multi-value return are sensitive, for `pw, err := other.F(u)`), and
+	// the cross-package worklist below does not revisit assignments. Visiting
+	// in map-iteration order made such findings appear or vanish between runs.
+	for _, pkg := range dependencyOrder(wp.world.Packages) {
 		if pkg == nil || pkg.Types == nil || pkg.TypesInfo == nil {
 			continue
 		}
@@ -716,4 +722,47 @@ func resolveCallee(fun ast.Expr, info *types.Info) types.Object {
 		return info.Uses[f.Sel]
 	}
 	return nil
+}
+
+// dependencyOrder returns pkgs so that every package comes after the packages
+// it imports (restricted to pkgs). Go forbids import cycles, so this is a
+// total topological order; ties are broken by import path so the result is
+// deterministic regardless of the input order.
+func dependencyOrder(pkgs []*packages.Package) []*packages.Package {
+	inSet := make(map[*packages.Package]bool, len(pkgs))
+	for _, p := range pkgs {
+		if p != nil {
+			inSet[p] = true
+		}
+	}
+	sorted := make([]*packages.Package, 0, len(inSet))
+	for p := range inSet {
+		sorted = append(sorted, p)
+	}
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].PkgPath < sorted[j].PkgPath })
+
+	out := make([]*packages.Package, 0, len(sorted))
+	visited := make(map[*packages.Package]bool, len(sorted))
+	var visit func(p *packages.Package)
+	visit = func(p *packages.Package) {
+		if visited[p] {
+			return
+		}
+		visited[p] = true
+		imports := make([]string, 0, len(p.Imports))
+		for path := range p.Imports {
+			imports = append(imports, path)
+		}
+		sort.Strings(imports)
+		for _, path := range imports {
+			if imp := p.Imports[path]; inSet[imp] {
+				visit(imp)
+			}
+		}
+		out = append(out, p)
+	}
+	for _, p := range sorted {
+		visit(p)
+	}
+	return out
 }
