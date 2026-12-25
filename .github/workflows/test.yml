@@ -6,14 +6,24 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    
+    # Test the minimum version from go.mod and the latest stable release.
+    # Users build leakhound with newer Go than go.mod states; an outdated
+    # golang.org/x/tools broke --ssa and --single-package on Go 1.27 while
+    # the go.mod-only job stayed green.
+    strategy:
+      fail-fast: false
+      matrix:
+        go: [go.mod, stable]
+    name: test (go ${{ matrix.go }})
+
     steps:
     - uses: actions/checkout@v5
-    
+
     - name: Set up Go
       uses: actions/setup-go@v6
       with:
-        go-version-file: go.mod
+        go-version-file: ${{ matrix.go == 'go.mod' && 'go.mod' || '' }}
+        go-version: ${{ matrix.go == 'stable' && 'stable' || '' }}
     
     - name: Build
       run: make build
