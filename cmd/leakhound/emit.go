@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -24,19 +25,44 @@ type emitter interface {
 	note(message string, fields map[string]any)
 	warning(code, message string)
 	nextCommand(description, command string)
+	// progress reports what a long step is doing. Only shown to a human
+	// watching a terminal; dropped for pipes, CI and JSON mode.
+	progress(message string)
 	error(e *cliError)
 }
 
-func newEmitter(format string, w io.Writer) emitter {
+// newEmitter creates the stderr emitter. tty reports whether the original
+// stderr is a terminal (it may be wrapped in a gatedWriter by then).
+func newEmitter(format string, w io.Writer, tty bool) emitter {
 	if format == formatJSON {
 		return &jsonEmitter{w: w}
 	}
-	return &textEmitter{w: w}
+	return &textEmitter{w: w, tty: tty}
+}
+
+// isTerminal reports whether w is a character device. Unlike for stdin
+// (where /dev/null must not count as a TTY, see the agent CLI article), a
+// false positive here only sends progress lines to /dev/null, so the
+// dependency-free ModeCharDevice check is sufficient.
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 type textEmitter struct {
 	w           io.Writer
+	tty         bool
 	printedNext bool
+}
+
+func (t *textEmitter) progress(message string) {
+	if t.tty {
+		fmt.Fprintf(t.w, "%s\n", sanitize(message))
+	}
 }
 
 func (t *textEmitter) finding(path string, line, col int, message, ruleID string) {
@@ -64,6 +90,9 @@ func (t *textEmitter) error(e *cliError) {
 		// The findings and summary have already been printed; repeating them
 		// as an "error" would just be noise for humans.
 		return
+	}
+	if e.ShowUsage {
+		fmt.Fprint(t.w, shortUsageText)
 	}
 	fmt.Fprintf(t.w, "error: %s\n", sanitize(e.Message))
 	if e.Hint != "" {
@@ -98,6 +127,8 @@ func (j *jsonEmitter) note(message string, fields map[string]any) {
 func (j *jsonEmitter) warning(code, message string) {
 	j.write(map[string]any{"type": "warning", "code": code, "message": message})
 }
+
+func (j *jsonEmitter) progress(string) {}
 
 func (j *jsonEmitter) nextCommand(description, command string) {
 	j.write(map[string]any{"type": "next_command", "description": description, "command": command})

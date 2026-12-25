@@ -434,7 +434,7 @@ func TestAnalyzeCancelledIsNotLoadError(t *testing.T) {
 		t.Fatal(perr)
 	}
 	var stdout, stderr bytes.Buffer
-	if code := analyze(ctx, opts, &stdout, newEmitter(formatJSON, &stderr)); code != exitInterrupted {
+	if code := analyze(ctx, opts, &stdout, newEmitter(formatJSON, &stderr, false)); code != exitInterrupted {
 		t.Fatalf("exit = %d, want %d; stderr=%s", code, exitInterrupted, stderr.String())
 	}
 	if stderr.Len() != 0 || stdout.Len() != 0 {

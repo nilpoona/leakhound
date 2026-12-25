@@ -71,6 +71,20 @@ Not covered: --single-package, which keeps go vet's codes (0 ok, 1 error,
 
 Suppress a finding you have confirmed is safe with //noleak:<RULE_ID> on the
 same line or the line above it.
+
+Docs:   https://github.com/nilpoona/leakhound#readme
+Issues: https://github.com/nilpoona/leakhound/issues
+`
+
+// shortUsageText is shown in text mode when no package patterns are given.
+const shortUsageText = `leakhound detects struct fields tagged sensitive:"true" that reach logging calls.
+
+Usage: leakhound [flags] <package patterns>
+  leakhound ./...
+  leakhound --format=json ./...
+
+Run 'leakhound --help' for all flags and exit codes.
+
 `
 
 type options struct {
@@ -101,7 +115,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	} else if wantsJSON(args) {
 		format = formatJSON
 	}
-	em := newEmitter(format, stderr)
+	tty := isTerminal(stderr)
+	em := newEmitter(format, stderr, tty)
 
 	if perr != nil {
 		em.error(perr)
@@ -134,11 +149,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// output through gates that are closed before "interrupted" is written,
 	// so that error line really is the last thing on stderr.
 	outGate, errGate := &gatedWriter{w: stdout}, &gatedWriter{w: stderr}
-	em = newEmitter(format, errGate)
+	em = newEmitter(format, errGate, tty)
 	interrupted := func() int {
 		outGate.close()
 		errGate.close()
-		newEmitter(format, stderr).error(&cliError{
+		newEmitter(format, stderr, tty).error(&cliError{
 			Code: codeInterrupted, ExitCode: exitInterrupted, Message: "interrupted",
 			Hint: "Re-run the same command to analyze again.",
 		})
@@ -156,7 +171,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				done <- result{fail(em, &cliError{
 					Code: codeInternal, ExitCode: exitInternal,
 					Message: fmt.Sprintf("analyzer panicked: %v", r),
-					Hint:    "This is a leakhound bug. Please report it with the input that triggers it.",
+					Hint:    "This is a leakhound bug. Please report it at " + issuesURL + " with 'leakhound --version' and the code that triggers it.",
 				})}
 			}
 		}()
@@ -216,7 +231,7 @@ func parseArgs(args []string) (*options, *cliError) {
 				opts.help = true
 				return opts, nil
 			}
-			return nil, usageError("", "%v", err)
+			return nil, flagError(err)
 		}
 		remaining := fs.Args()
 		consumed := len(rest) - len(remaining)
@@ -234,8 +249,11 @@ func parseArgs(args []string) (*options, *cliError) {
 	switch opts.format {
 	case formatText, formatJSON, formatSARIF:
 	default:
-		return nil, usageError("Use one of: --format=text, --format=json, --format=sarif.",
-			"unknown output format %q", opts.format)
+		hint := "Use one of: --format=text, --format=json, --format=sarif."
+		if s := suggest(opts.format, []string{formatText, formatJSON, formatSARIF}); s != "" {
+			hint = fmt.Sprintf("Did you mean --format=%s? ", s) + hint
+		}
+		return nil, usageError(hint, "unknown output format %q", opts.format)
 	}
 	if opts.help || opts.version {
 		return opts, nil
@@ -248,7 +266,9 @@ func parseArgs(args []string) (*options, *cliError) {
 			"--format=json is not supported with --single-package")
 	}
 	if len(opts.patterns) == 0 {
-		return nil, usageError("Pass at least one package pattern, e.g. 'leakhound ./...'.", "no package patterns given")
+		e := usageError("Pass at least one package pattern, e.g. 'leakhound ./...'.", "no package patterns given")
+		e.ShowUsage = true
+		return nil, e
 	}
 	return opts, nil
 }
@@ -268,6 +288,12 @@ func analyze(ctx context.Context, opts *options, stdout io.Writer, em emitter) i
 	if err != nil {
 		return fail(em, configError(err))
 	}
+	// clig.dev: make reading files the user did not pass explicit.
+	if path := configInUse(opts.configPath); path != "" {
+		em.note("Using config "+path, map[string]any{"config": path})
+	}
+
+	em.progress("Loading packages...")
 
 	pkgCfg := &packages.Config{
 		Context: ctx,
@@ -312,6 +338,7 @@ func analyze(ctx context.Context, opts *options, stdout io.Writer, em emitter) i
 	}
 
 	allPkgs := flattenWithDeps(pkgs)
+	em.progress(fmt.Sprintf("Analyzing %d package(s)...", len(allPkgs)))
 
 	var findings []detector.Finding
 	if opts.ssa {
