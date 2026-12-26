@@ -72,7 +72,7 @@ leakhound --ssa ./...
 
 By default leakhound runs in **whole-program mode**, loading the target packages plus their transitive dependencies (`packages.Load` with `NeedDeps`) so it can follow sensitive values across import boundaries. Use `--single-package` to fall back to the per-package driver if you need `go vet`-compatible output.
 
-**SSA mode** (`--ssa`) uses Static Single Assignment form for data flow analysis, providing automatic flow-sensitivity where each variable assignment creates a new value. It detects the same cases as the default analyzer, including cross-package tracking (LH0005/LH0006) and logging libraries configured in `.leakhound.yaml`. Because it is flow-sensitive, it does not report a variable that was reassigned to a safe value, and it also follows values through `fmt.Sprintf`, string concatenation and `logger.With(...)`. Rule IDs and columns can differ from the default mode (for example, a logged variable is reported as LH0004 at the log call instead of LH0001).
+**SSA mode** (`--ssa`) uses Static Single Assignment form for data flow analysis, providing automatic flow-sensitivity where each variable assignment creates a new value. It detects the same cases as the default analyzer, including cross-package tracking (LH0005/LH0006) and logging libraries configured in `.leakhound.yaml`. Because it is flow-sensitive, it does not report a variable that was reassigned to a safe value, and it also follows values through `fmt.Sprintf`, string concatenation and `logger.With(...)`. Findings use the same rule IDs, positions and messages as the default mode, so `//noleak:` comments and `suppress.rules` apply unchanged.
 
 #### Output Formats
 `leakhound` supports multiple output formats for different use cases:

@@ -22,6 +22,7 @@ import (
 	"github.com/nilpoona/leakhound/reporter/sarif"
 	"golang.org/x/tools/go/analysis/singlechecker"
 	"golang.org/x/tools/go/packages"
+	gossa "golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
 )
 
@@ -505,7 +506,9 @@ func relPath(workDir, path string) string {
 
 // analyzeSSA performs SSA-based whole-program analysis.
 func analyzeSSA(allPkgs []*packages.Package, fs *token.FileSet, cfg *config.Config) ([]detector.Finding, error) {
-	prog, ssaPkgs := ssautil.AllPackages(allPkgs, 0)
+	// GlobalDebug records which expression produced each value, so findings
+	// can be classified and positioned like the default engine's.
+	prog, ssaPkgs := ssautil.AllPackages(allPkgs, gossa.GlobalDebug)
 	// Build packages on this goroutine rather than via prog.Build(), which
 	// fans out to goroutines whose panics cannot be recovered by the caller.
 	for _, p := range prog.AllPackages() {
