@@ -340,3 +340,97 @@ func TestSuppressionFilterApply_AllConfigRules(t *testing.T) {
 		}
 	}
 }
+
+// TestSuppressionFilterApply_LineDirectives: with //line directives (cgo,
+// generated code) positions are remapped. The statement rule must use the
+// same remapped lines as the directive index.
+func TestSuppressionFilterApply_LineDirectives(t *testing.T) {
+	src := "package p\n" + // 1
+		"\n" + // 2
+		"func f(u any) {\n" + // 3
+		"//line other.go:100\n" + // 4 (the next line becomes other.go:100)
+		"\t//noleak:LH0003\n" + // other.go:100
+		"\tcall(\n" + // other.go:101
+		"\t\t\"user\",\n" + // other.go:102
+		"\t\tu,\n" + // other.go:103 ← finding
+		"\t)\n" + // other.go:104
+		"}\n" +
+		"func call(...any) {}\n"
+
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "test.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf := fset.File(file.Pos())
+	finding := tf.LineStart(8) + 2 // the u argument
+	if p := fset.Position(finding); p.Filename != "other.go" || p.Line != 103 {
+		t.Fatalf("test setup: finding at %v, want other.go:103", p)
+	}
+
+	sf := &SuppressionFilter{}
+	sf.Build([]*ast.File{file}, fset)
+	result := sf.Apply([]Finding{{Pos: finding, RuleID: RuleIDSensitiveStruct}}, fset, &config.Config{})
+	if !result[0].Suppressed {
+		t.Error("finding in a //line-mapped multi-line call should be suppressed by the directive above the call")
+	}
+}
+
+// TestSuppressionFilterApply_LineDirectiveSwitchesFile: a //line directive
+// inside a call moves the finding to another file name. The directive above
+// the statement is found under the statement's own file name.
+func TestSuppressionFilterApply_LineDirectiveSwitchesFile(t *testing.T) {
+	src := "package p\n" + // 1
+		"\n" + // 2
+		"func f(u any) {\n" + // 3
+		"\t//noleak:LH0003\n" + // 4
+		"\tcall(\n" + // 5
+		"\t\t\"user\",\n" + // 6
+		"//line gen.go:40\n" + // 7
+		"\t\tu,\n" + // gen.go:40 ← finding
+		"\t)\n" +
+		"}\n" +
+		"func call(...any) {}\n"
+
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "test.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finding := fset.File(file.Pos()).LineStart(8) + 2
+	if p := fset.Position(finding); p.Filename != "gen.go" || p.Line != 40 {
+		t.Fatalf("test setup: finding at %v, want gen.go:40", p)
+	}
+
+	sf := &SuppressionFilter{}
+	sf.Build([]*ast.File{file}, fset)
+	result := sf.Apply([]Finding{{Pos: finding, RuleID: RuleIDSensitiveStruct}}, fset, &config.Config{})
+	if !result[0].Suppressed {
+		t.Error("the directive above the statement (test.go:4) should suppress the finding remapped to gen.go:40")
+	}
+}
+
+// TestSuppressionFilterBuild_Standalone pins how a directive is classified.
+func TestSuppressionFilterBuild_Standalone(t *testing.T) {
+	src := "package p\n" + // 1
+		"func f() {\n" + // 2
+		"\t//noleak:LH0001\n" + // 3: standalone
+		"\tcall() //noleak:LH0002\n" + // 4: trailing
+		"\tcall(1, //noleak:LH0003\n" + // 5: trailing (after a comma)
+		"\t\t2)\n" + // 6
+		"}\n" +
+		"func call(...any) {}\n"
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "test.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf := &SuppressionFilter{}
+	sf.Build([]*ast.File{file}, fset)
+	for line, want := range map[int]bool{3: true, 4: false, 5: false} {
+		ds := sf.index["test.go"][line]
+		if len(ds) != 1 || ds[0].standalone != want {
+			t.Errorf("line %d: directives = %+v, want one with standalone=%v", line, ds, want)
+		}
+	}
+}
