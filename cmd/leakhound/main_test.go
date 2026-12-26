@@ -204,3 +204,20 @@ func TestSanitize(t *testing.T) {
 		t.Errorf("sanitize changed plain text: %q", got)
 	}
 }
+
+func TestIsToolchainSkew(t *testing.T) {
+	for _, tt := range []struct {
+		msg  string
+		want bool
+	}{
+		// Captured from a go1.26.0 build run under go1.27.4.
+		{"package requires newer Go version go1.27 (application built with go1.26)", true},
+		{"file requires newer Go version go1.28 (application built with go1.27)", true},
+		{"cannot use 1 (untyped int constant) as string value in return statement", false},
+		{"This application uses version go1.26 of the source-processing packages but runs version go1.27 of 'go list'.", false},
+	} {
+		if got := isToolchainSkew(tt.msg); got != tt.want {
+			t.Errorf("isToolchainSkew(%q) = %v, want %v", tt.msg, got, tt.want)
+		}
+	}
+}
