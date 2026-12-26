@@ -89,6 +89,12 @@ type SSAAnalyzer struct {
 	// targets restricts which packages' functions are analyzed (nil: all)
 	targets map[*ssa.Package]bool
 
+	// reporting is set during the final pass that reports log calls
+	reporting bool
+
+	// exprIdx caches each function's syntax-to-value index (see classify.go)
+	exprIdx map[*ssa.Function]*exprIndex
+
 	// funcSet holds the functions in funcs, for isAnalyzed
 	funcSet map[*ssa.Function]bool
 
@@ -141,6 +147,7 @@ func NewSSAAnalyzer(prog *ssa.Program, fset *token.FileSet) *SSAAnalyzer {
 		sensitiveFuncs:   make(map[*ssa.Function]*SensitiveSource),
 		sensitiveFuncPos: make(map[sensitiveReturnKey]*SensitiveSource),
 		sinkParams:       make(map[*ssa.Parameter]bool),
+		exprIdx:          make(map[*ssa.Function]*exprIndex),
 		findings:         make([]*Finding, 0),
 		fset:             fset,
 	}

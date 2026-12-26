@@ -2,6 +2,7 @@ package ssa_test
 
 import (
 	"fmt"
+	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,9 +10,11 @@ import (
 	"testing"
 
 	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
 
 	"github.com/nilpoona/leakhound/config"
+	"github.com/nilpoona/leakhound/detector"
 	leakhoundssa "github.com/nilpoona/leakhound/detector/ssa"
 )
 
@@ -77,6 +80,8 @@ import "log/slog"
 
 func LogGeneric[T any](v T) { slog.Info("m", "v", v) }
 
+func LogTwo(a, b string) { slog.Info("x", "b", b) }
+
 type Account struct {
 	Token string ` + "`sensitive:\"true\"`" + `
 }
@@ -90,11 +95,32 @@ var myLogConfig = &config.Config{Targets: []config.TargetConfig{{
 	Methods:   []config.MethodConfig{{Receiver: "*Logger", Names: []string{"Info"}}},
 }}}
 
+// finding is one reported leak, as file (base name), line, column and SARIF
+// rule ID. Lines in main.go are counted from the first line of the case body.
+type finding struct {
+	file      string
+	line, col int
+	rule      string
+}
+
+// key renders "line:rule" for main.go and "file:line:rule" for the helper
+// packages, the format of the want lists.
+func (f finding) key() string {
+	if f.file == "main.go" {
+		return fmt.Sprintf("%d:%s", f.line, f.rule)
+	}
+	return fmt.Sprintf("%s:%d:%s", f.file, f.line, f.rule)
+}
+
+func (f finding) String() string {
+	return fmt.Sprintf("%s:%d:%d:%s", f.file, f.line, f.col, f.rule)
+}
+
 // analyzeSnippet builds a module whose main package is coveragePrelude +
-// body, runs the SSA analyzer and returns "line:rule" pairs in the
-// analyzer's output order, with line numbers counted from the first line of
-// body (1-based). Findings in the helper packages are "file:line:rule".
-func analyzeSnippet(t *testing.T, body string, cfg *config.Config) []string {
+// body and runs both engines on it: the SSA engine (built with
+// ssa.GlobalDebug, as the CLI does) and the AST whole-program engine. Both
+// results are in the engines' output order.
+func analyzeSnippet(t *testing.T, body string, cfg *config.Config) (ssaFindings, astFindings []finding) {
 	t.Helper()
 	dir := t.TempDir()
 	files := map[string]string{
@@ -126,42 +152,77 @@ func analyzeSnippet(t *testing.T, body string, cfg *config.Config) []string {
 	if packages.PrintErrors(pkgs) > 0 {
 		t.Fatal("package errors")
 	}
-	prog, ssaPkgs := ssautil.AllPackages(pkgs, 0)
+	fset := pkgs[0].Fset
+	toFinding := func(pos token.Pos, rule string) finding {
+		p := fset.Position(pos)
+		f := finding{file: filepath.Base(p.Filename), line: p.Line, col: p.Column, rule: detector.ToSARIFRuleID(rule)}
+		if f.file == "main.go" {
+			f.line -= coveragePreludeLines
+		}
+		return f
+	}
+
+	prog, ssaPkgs := ssautil.AllPackages(pkgs, ssa.GlobalDebug)
 	for _, p := range prog.AllPackages() {
 		p.Build()
 	}
-	a := leakhoundssa.NewSSAAnalyzer(prog, pkgs[0].Fset)
+	a := leakhoundssa.NewSSAAnalyzer(prog, fset)
 	a.SetConfig(cfg)
 	// Like the CLI: analyze the module's packages, not the standard library
 	// that ssautil.AllPackages builds alongside them.
 	a.SetTargetPackages(ssaPkgs)
 	a.Analyze()
-
-	var got []string
 	for _, f := range a.GetFindings() {
-		pos := pkgs[0].Fset.Position(f.Pos)
-		if base := filepath.Base(pos.Filename); base != "main.go" {
-			// A finding in a helper package (file:line:rule, absolute line)
-			got = append(got, fmt.Sprintf("%s:%d:%s", base, pos.Line, f.RuleID))
-			continue
-		}
-		got = append(got, fmt.Sprintf("%d:%s", pos.Line-coveragePreludeLines, f.RuleID))
+		ssaFindings = append(ssaFindings, toFinding(f.Pos, f.RuleID))
 	}
-	return got
+
+	astCfg := cfg
+	if astCfg == nil {
+		astCfg = &config.Config{}
+	}
+	wp := detector.NewWholeProgramCollector(detector.NewWorldView(fset, pkgs), astCfg)
+	wp.Collect()
+	for _, f := range wp.Analyze() {
+		astFindings = append(astFindings, toFinding(f.Pos, f.RuleID))
+	}
+	return ssaFindings, astFindings
+}
+
+func keys(fs []finding) []string {
+	out := make([]string, len(fs))
+	for i, f := range fs {
+		out[i] = f.key()
+	}
+	slices.Sort(out)
+	return out
+}
+
+func sortedStrings(fs []finding) []string {
+	out := make([]string, len(fs))
+	for i, f := range fs {
+		out[i] = f.String()
+	}
+	slices.Sort(out)
+	return out
 }
 
 func TestSSACoverage(t *testing.T) {
 	const (
-		field  = "sensitive-field"
-		whole  = "sensitive-struct"
-		retPkg = "cross-pkg-sensitive-return"
-		sink   = "cross-pkg-sensitive-sink"
+		variable = "LH0001"
+		call     = "LH0002"
+		whole    = "LH0003"
+		field    = "LH0004"
+		retPkg   = "LH0005"
+		sink     = "LH0006"
 	)
 	tests := []struct {
 		name string
 		body string
 		cfg  *config.Config
 		want []string
+		// astDiffers, when set, explains why the AST engine reports
+		// something else (a case where SSA is right)
+		astDiffers string
 	}{
 		{
 			name: "slog.Log and LogAttrs, package and method",
@@ -227,7 +288,8 @@ func TestSSACoverage(t *testing.T) {
 	slog.Info("m", "s", secret(u.Password))
 }
 `,
-			want: []string{"3:" + field, "4:" + field, "5:" + field, "7:" + field},
+			want:       []string{"3:" + variable, "4:" + field, "5:" + field, "7:" + field},
+			astDiffers: "the AST engine loses the taint through fmt.Sprintf into a variable",
 		},
 		{
 			name: "a whole struct passed to a non-wrapper call is not logged",
@@ -258,7 +320,8 @@ func f(u User) {
 			want: []string{"10:" + field, "2:" + field, "6:" + field},
 		},
 		{
-			name: "reassignment clears the value (flow-sensitive)",
+			name:       "reassignment clears the value (flow-sensitive)",
+			astDiffers: "the AST engine is flow-insensitive and still reports the variable",
 			body: `func f(u User) {
 	p := u.Password
 	p = "redacted"
@@ -273,7 +336,8 @@ func f(u User) {
 	l.With("u", u).Info("m")
 }
 `,
-			want: []string{"2:" + whole},
+			want:       []string{"2:" + whole},
+			astDiffers: "the AST engine does not inspect the receiver of a log call",
 		},
 		{
 			name: "configured logging targets",
@@ -304,7 +368,7 @@ func f(u User) {
 	slog.Info("m", "p", pw(u))
 }
 `,
-			want: []string{"5:" + field},
+			want: []string{"5:" + call},
 		},
 		{
 			name: "generic functions (stdlib and own)",
@@ -316,7 +380,8 @@ func f(u User) {
 	slog.Info("m", "p", id(u.Password))
 }
 `,
-			want: []string{"5:" + field, "6:" + field},
+			want:       []string{"5:" + variable, "6:" + call},
+			astDiffers: "the AST engine tracks no data flow through generic functions (cmp.Or) and does not know id returns its argument",
 		},
 		{
 			name: "generic cross-package sink",
@@ -326,7 +391,7 @@ func f(u User) {
 `,
 			// The callee's own log line fires too, as in the AST engine: one
 			// finding tells the library author, the other the caller.
-			want: []string{"2:" + sink, "secret.go:5:" + field},
+			want: []string{"2:" + sink, "secret.go:5:" + variable},
 		},
 		{
 			name: "one finding per log call when sources differ",
@@ -337,7 +402,7 @@ func f(u User, a secret.Account) {
 	helper(secret.Token(a))
 }
 `,
-			want: []string{"1:" + field},
+			want: []string{"1:" + variable},
 		},
 		{
 			name: "a configured package's own bodies are analyzed, not assumed to wrap",
@@ -350,6 +415,41 @@ func f(u User, a secret.Account) {
 			want: nil,
 		},
 		{
+			name: "a nested call whose result the data flow proves clean",
+			body: `func redact(s string) string { return "***" }
+
+func f(u User) {
+	slog.Info("m", "p", redact(u.Password))
+	slog.Info("m", "n", len(strings.ToUpper(u.Password)))
+	slog.Info("m", "p", strings.ToUpper(u.Password))
+}
+`,
+			want:       []string{"6:" + field},
+			astDiffers: "the AST engine reports a sensitive field inside any nested call; SSA sees that redact and len return clean values",
+		},
+		{
+			name: "a multi-value result spread into a log call",
+			body: `func two(u User) (string, string) { return u.Name, u.Password }
+
+func f(u User) {
+	fmt.Println(two(u))
+}
+`,
+			want:       []string{"4:" + field},
+			astDiffers: "the AST engine does not track multi-value results spread into a call",
+		},
+		{
+			name: "a multi-value result spread into a cross-package sink",
+			body: `func two(u User) (string, string) { return u.Name, u.Password }
+
+func f(u User) {
+	secret.LogTwo(two(u))
+}
+`,
+			want:       []string{"4:" + sink, "secret.go:7:" + variable},
+			astDiffers: "the AST engine does not track multi-value results spread into a call",
+		},
+		{
 			name: "cross-package return is reported once, only when logged",
 			body: `func f(a secret.Account) {
 	_ = secret.Token(a)
@@ -358,18 +458,27 @@ func f(u User, a secret.Account) {
 	slog.Info("m", "t", secret.Token(a))
 }
 `,
-			want: []string{"4:" + retPkg, "5:" + retPkg},
+			// A variable holding the value is LH0001, as in the AST engine.
+			want: []string{"4:" + variable, "5:" + retPkg},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got := analyzeSnippet(t, tt.body, tt.cfg)
-			slices.Sort(got)
+			ssaGot, astGot := analyzeSnippet(t, tt.body, tt.cfg)
 			want := slices.Clone(tt.want)
 			slices.Sort(want)
-			if !slices.Equal(got, want) {
-				t.Errorf("findings (line:rule) = %v, want %v", got, want)
+			if got := keys(ssaGot); !slices.Equal(got, want) {
+				t.Errorf("SSA findings (line:rule) = %v, want %v", got, want)
+			}
+			// Parity with the AST engine: same line, column and rule, unless
+			// the case documents why SSA is right to differ.
+			s, a := sortedStrings(ssaGot), sortedStrings(astGot)
+			if tt.astDiffers == "" && !slices.Equal(s, a) {
+				t.Errorf("SSA and AST differ:\n  SSA %v\n  AST %v", s, a)
+			}
+			if tt.astDiffers != "" && slices.Equal(s, a) {
+				t.Errorf("astDiffers is set (%s) but the engines now agree: %v; drop it", tt.astDiffers, s)
 			}
 		})
 	}
@@ -387,12 +496,12 @@ func c(u User) {
 }
 func d(u User) { log.Println(u.Password) }
 `
-	first := analyzeSnippet(t, body, nil)
+	first, _ := analyzeSnippet(t, body, nil)
 	if len(first) != 4 {
 		t.Fatalf("expected 4 findings, got %v", first)
 	}
 	for i := 0; i < 5; i++ {
-		if got := analyzeSnippet(t, body, nil); !slices.Equal(got, first) {
+		if got, _ := analyzeSnippet(t, body, nil); !slices.Equal(got, first) {
 			t.Fatalf("run %d: findings %v, first run %v", i, got, first)
 		}
 	}

@@ -1,6 +1,7 @@
 package ssa
 
 import (
+	"fmt"
 	"go/token"
 	"go/types"
 	"sort"
@@ -39,8 +40,17 @@ func (sa *SSAAnalyzer) Analyze() {
 		}
 	}
 
-	// Phase 3: Propagate sensitivity through function calls
-	// SSA provides explicit call graph, making this more precise than AST
+	// Phase 3: Report log calls, once, after the data flow has converged.
+	// Reporting during the iterations would report a log call with what an
+	// early iteration knew (u.Password inside id(u.Password) as LH0004) and
+	// again with what a later one knows (id returns it: LH0002).
+	sa.reporting = true
+	for _, fn := range sa.funcs {
+		sa.analyzeFunction(fn)
+	}
+	sa.reporting = false
+
+	// Propagate sensitivity through function calls (placeholder)
 	sa.propagateThroughCalls()
 
 	// Phase 4: Detect LH0006 violations (sensitive args to sink parameters in cross-package calls)
@@ -435,11 +445,19 @@ func (sa *SSAAnalyzer) analyzeStore(instr *ssa.Store) {
 func (sa *SSAAnalyzer) analyzeCall(instr *ssa.Call) {
 	// Check if this is a logging function call
 	if sa.isLogCall(instr) {
-		// This is a logging call - check all arguments for sensitive data
+		// Mark any parameter that flows into this log call as a sink
 		for _, arg := range instr.Call.Args {
-			// Mark any parameter that flows into this log call as a sink
 			sa.markSinkParameter(arg)
+		}
 
+		// Report sensitive arguments (final pass only). With debug info
+		// (ssa.GlobalDebug), findings are classified from the syntax like
+		// the AST engine's; otherwise by value, at the log call.
+		reported := !sa.reporting || sa.reportLogCall(instr)
+		for _, arg := range instr.Call.Args {
+			if reported {
+				break
+			}
 			if source := sa.GetSource(arg); source != nil {
 				// Found sensitive data being logged!
 				switch {
@@ -816,7 +834,29 @@ func (sa *SSAAnalyzer) detectCrossPackageSinkViolations() {
 					continue
 				}
 
-				// This is a cross-package call
+				// This is a cross-package call. With debug info, report at
+				// each sensitive argument expression, like the AST engine.
+				if args := sa.sinkArgs(call, callee); args != nil {
+					for _, a := range args {
+						source := sa.GetSource(a.value)
+						if source == nil || !sa.sinkParams[a.param] {
+							continue
+						}
+						name := callee.Name()
+						if origin := callee.Origin(); origin != nil {
+							name = origin.Name()
+						}
+						what := fmt.Sprintf("sensitive field %q", source.qualifiedField())
+						if source.WholeStruct {
+							what = fmt.Sprintf("type '%s' with sensitive fields", source.TypeName)
+						}
+						sa.addFinding(a.expr.Pos(), fmt.Sprintf(
+							"%s is passed to cross-package function %q whose parameter %q is logged downstream",
+							what, name, a.param.Name()), RuleIDCrossPkgSensitiveSink, source)
+					}
+					continue
+				}
+
 				// Check each argument for sensitivity + sink combination
 				for i, arg := range call.Call.Args {
 					source := sa.GetSource(arg)
@@ -840,7 +880,11 @@ func (sa *SSAAnalyzer) detectCrossPackageSinkViolations() {
 					message := source.describe() +
 						" is passed to sink parameter in cross-package function (callee in \"" +
 						funcPackage(callee).Pkg.Path() + "\")"
-					sa.addFinding(arg.Pos(), message, ruleID, source)
+					pos := arg.Pos()
+					if !pos.IsValid() {
+						pos = call.Pos() // e.g. an Extract of f(two(u))
+					}
+					sa.addFinding(pos, message, ruleID, source)
 				}
 			}
 		}

@@ -11,6 +11,11 @@ import (
 	leakhoundssa "github.com/nilpoona/leakhound/detector/ssa"
 )
 
+// The tests in this file and cross_package_test.go build SSA without
+// ssa.GlobalDebug, so they cover the fallback that reports by value at the
+// log call. The CLI builds with GlobalDebug; that path (AST-compatible rule
+// IDs, positions and messages) is covered by coverage_test.go.
+
 // TestMinimalDirectFieldAccess tests the most basic case:
 // Detecting direct field access in a logging call.
 //
