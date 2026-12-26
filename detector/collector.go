@@ -37,7 +37,7 @@ func NewDataFlowCollector(pass *analysis.Pass, cfg *config.Config) *DataFlowColl
 	fieldCollector := NewFieldCollector(pass)
 	varTracker := NewVarTracker(pass, fieldCollector.GetSensitiveFields())
 	logDetector := NewLogDetectorWithConfig(pass, cfg)
-	detector := NewDetector(pass, fieldCollector.GetSensitiveFields(), varTracker)
+	detector := NewDetector(pass, fieldCollector.GetSensitiveFields(), varTracker).withLogDetector(logDetector)
 
 	return &DataFlowCollector{
 		pass:           pass,
@@ -56,7 +56,7 @@ func NewDataFlowCollectorForWorld(pass *analysis.Pass, cfg *config.Config, world
 	fieldCollector := NewFieldCollectorWithFields(pass, world.sensitiveFields)
 	varTracker := NewVarTrackerForWorld(pass, world)
 	logDetector := NewLogDetectorWithConfig(pass, cfg)
-	detector := NewDetector(pass, world.sensitiveFields, varTracker)
+	detector := NewDetector(pass, world.sensitiveFields, varTracker).withLogDetector(logDetector)
 
 	return &DataFlowCollector{
 		pass:           pass,
@@ -180,7 +180,7 @@ func (c *DataFlowCollector) collectFromFunction(funcDecl *ast.FuncDecl) {
 // Renamed from AnalyzeAndReport - reporting is now caller's responsibility
 func (c *DataFlowCollector) Analyze() []Finding {
 	// Re-initialize detector with updated sensitive fields (after collection is complete)
-	c.detector = NewDetector(c.pass, c.fieldCollector.GetSensitiveFields(), c.varTracker)
+	c.detector = NewDetector(c.pass, c.fieldCollector.GetSensitiveFields(), c.varTracker).withLogDetector(c.logDetector)
 
 	// Collect all findings from log calls
 	var allFindings []Finding

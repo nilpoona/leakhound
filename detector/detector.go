@@ -23,21 +23,46 @@ type Detector struct {
 	pass            *analysis.Pass
 	sensitiveFields map[sensitiveField]bool
 	varTracker      *VarTracker
+	// logDetector decides which nested calls pass their arguments through to
+	// the log output (see LogDetector.IsValueWrapperCall).
+	logDetector *LogDetector
 }
 
-// NewDetector creates a new Detector
+// NewDetector creates a new Detector. Nested-call classification uses the
+// built-in wrappers (log/slog, fmt); collectors that load a config attach a
+// configured LogDetector so custom logging packages count as wrappers too.
 func NewDetector(pass *analysis.Pass, sensitiveFields map[sensitiveField]bool, varTracker *VarTracker) *Detector {
 	return &Detector{
 		pass:            pass,
 		sensitiveFields: sensitiveFields,
 		varTracker:      varTracker,
+		logDetector:     NewLogDetector(pass),
 	}
+}
+
+// withLogDetector replaces the LogDetector used to classify nested calls.
+func (d *Detector) withLogDetector(ld *LogDetector) *Detector {
+	if ld != nil {
+		d.logDetector = ld
+	}
+	return d
 }
 
 // CheckArgForSensitiveData checks if an argument contains sensitive data
 // This includes: direct field access, variables, function calls, and entire structs
 // Returns a slice of Finding objects for each detected issue
 func (d *Detector) CheckArgForSensitiveData(arg ast.Expr) []Finding {
+	return d.checkArg(arg, true)
+}
+
+// checkArg implements CheckArgForSensitiveData. wholeValueLogged is false for
+// arguments of a nested call that does not embed them into the log as-is
+// (e.g. secret.GetPassword(u)): passing a whole struct into such a call is
+// not logging it, so the entire-struct and container checks are skipped.
+// Field accesses, sensitive variables and sensitive calls are still checked,
+// because a value derived from a sensitive field (strings.ToUpper(u.Password))
+// is likely still sensitive.
+func (d *Detector) checkArg(arg ast.Expr, wholeValueLogged bool) []Finding {
 	var findings []Finding
 
 	// First check if the argument is a sensitive variable
@@ -71,7 +96,7 @@ func (d *Detector) CheckArgForSensitiveData(arg ast.Expr) []Finding {
 	}
 
 	// Check if the argument itself is a struct with sensitive fields
-	if tv, ok := d.pass.TypesInfo.Types[arg]; ok {
+	if tv, ok := d.pass.TypesInfo.Types[arg]; ok && wholeValueLogged {
 		typ := tv.Type
 		// Get element type if it's a pointer type
 		if ptr, ok := typ.(*types.Pointer); ok {
@@ -123,9 +148,11 @@ func (d *Detector) CheckArgForSensitiveData(arg ast.Expr) []Finding {
 				findings = append(findings, *finding)
 			}
 		case *ast.CallExpr:
-			// Handle function calls like slog.Any("data", config)
+			// Wrappers like slog.Any("data", config) log their arguments as-is;
+			// other calls only log their return value (checked above).
+			passThrough := d.logDetector.IsValueWrapperCall(node, d.pass.TypesInfo)
 			for _, callArg := range node.Args {
-				findings = append(findings, d.CheckArgForSensitiveData(callArg)...)
+				findings = append(findings, d.checkArg(callArg, passThrough)...)
 			}
 			return false // Don't traverse into call expr again
 		}
