@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -361,12 +362,20 @@ func analyze(ctx context.Context, opts *options, stdout io.Writer, em emitter) i
 	// (matches staticcheck/gosec). The run still exits with load_error so a
 	// partial analysis is never mistaken for a clean one.
 	loadErrors := 0
+	toolchainTooNew := false
+	warned := make(map[string]bool) // one warning per distinct message
 	// Count errors in dependencies too: a root that imports a broken
 	// package loads without errors of its own but cannot be fully analyzed.
 	packages.Visit(pkgs, nil, func(pkg *packages.Package) {
 		for _, perr := range pkg.Errors {
 			loadErrors++
-			em.warning("package_load_error", perr.Error())
+			if isToolchainSkew(perr.Msg) {
+				toolchainTooNew = true
+			}
+			if msg := perr.Error(); !warned[msg] {
+				warned[msg] = true
+				em.warning("package_load_error", msg)
+			}
 		}
 	})
 
@@ -434,10 +443,19 @@ func analyze(ctx context.Context, opts *options, stdout io.Writer, em emitter) i
 	}
 
 	if loadErrors > 0 {
+		hint := "Fix the build first; 'go build " + quoteAll(opts.patterns) + "' shows the errors."
+		if toolchainTooNew {
+			// go/types is compiled into leakhound: a binary built with an
+			// older Go cannot type-check a newer standard library, so every
+			// package fails to load. Re-running cannot help; rebuilding can.
+			hint = fmt.Sprintf("This leakhound was built with %s, older than your Go toolchain, "+
+				"and cannot load its standard library. Reinstall it with your Go: "+
+				"go install github.com/nilpoona/leakhound/cmd/leakhound@latest", runtime.Version())
+		}
 		return fail(em, &cliError{
 			Code: codeLoad, ExitCode: exitLoad,
 			Message: fmt.Sprintf("%d package load error(s); results may be incomplete", loadErrors),
-			Hint:    "Fix the build first; 'go build " + quoteAll(opts.patterns) + "' shows the errors.",
+			Hint:    hint,
 		})
 	}
 	if reported > 0 {
@@ -541,6 +559,14 @@ func relPath(workDir, path string) string {
 		return "./" + filepath.ToSlash(rel)
 	}
 	return path
+}
+
+// isToolchainSkew reports whether a load error says the Go toolchain is newer
+// than the one leakhound was built with ("package requires newer Go version
+// go1.27 (application built with go1.26)"). go/types is compiled into the
+// binary, so it rejects standard-library sources from a newer Go.
+func isToolchainSkew(msg string) bool {
+	return strings.Contains(msg, "requires newer Go version")
 }
 
 // analyzeSSA performs SSA-based whole-program analysis. It also returns the

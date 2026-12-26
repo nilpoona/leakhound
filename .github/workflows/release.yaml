@@ -6,7 +6,12 @@ on:
       - 'v*'
 
 jobs:
+  # Nothing is published unless a release build of this commit works.
+  smoke:
+    uses: ./.github/workflows/release-smoke.yml
+
   release:
+    needs: smoke
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -16,10 +21,14 @@ jobs:
         with:
           fetch-depth: 0
       
+      # Build with the latest stable Go, not go.mod's minimum. go/types is
+      # compiled into the binary, and a binary built with Go 1.N cannot load
+      # the standard library of Go 1.N+1: v1.5.0 (built with 1.26) failed on
+      # every Go 1.27 install. Keep in step with release-smoke.yml.
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version-file: 'go.mod'
+          go-version: stable
       
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6

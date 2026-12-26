@@ -1,0 +1,43 @@
+name: Release smoke test
+
+# Builds leakhound the way the release does (GoReleaser, same Go) and runs
+# the binary on testdata. Called by test.yml on every push and by
+# release.yaml before anything is published.
+#
+# v1.5.0 shipped binaries built with go.mod's Go 1.26 that could not load
+# the Go 1.27 standard library: every run exited 5 with no findings. go test
+# never notices, because the test binary always matches the toolchain.
+
+on:
+  workflow_call:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # Keep in step with release.yaml: build with the latest stable Go, so
+      # the binaries can load the standard library of every Go release up to
+      # the current one.
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+
+      - name: GoReleaser check
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: latest
+          args: check
+
+      - name: Build a snapshot for this runner
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: latest
+          args: build --snapshot --clean --single-target --output dist/leakhound
+
+      - name: Run the binary on testdata
+        run: scripts/release-smoke.sh dist/leakhound

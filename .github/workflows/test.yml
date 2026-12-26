@@ -44,3 +44,6 @@ jobs:
           gofmt -s -l .
           exit 1
         fi
+
+  release-smoke:
+    uses: ./.github/workflows/release-smoke.yml

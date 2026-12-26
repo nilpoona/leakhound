@@ -28,6 +28,8 @@ go install github.com/nilpoona/leakhound/cmd/leakhound@latest
 
 Prebuilt binaries for Linux, macOS and Windows are also attached to each [GitHub release](https://github.com/nilpoona/leakhound/releases). Check the installed version with `leakhound --version`.
 
+leakhound type-checks your code with the Go version it was built with. The prebuilt binaries are built with the latest stable Go at release time. If your Go toolchain is newer than that, the run fails with `load_error` (exit 5) and a hint; reinstall with `go install` so leakhound is built with your Go.
+
 ## Usage
 ### 1. Tag sensitive fields
 ```go
