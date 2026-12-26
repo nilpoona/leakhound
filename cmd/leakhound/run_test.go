@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -116,6 +117,78 @@ func TestRunLoadErrorTakesPrecedenceOverFindings(t *testing.T) {
 		t.Error("expected a package_load_error warning line")
 	}
 	assertError(t, lastLine(t, stderr), codeLoad, exitLoad)
+}
+
+// TestRunBrokenDependency: the root package has no errors of its own but
+// imports one that does not type-check. go/packages reports the error only on
+// the dependency, and the SSA engine cannot build the root (it is marked
+// ill-typed). Either way the run must not look clean: load_error, with every
+// skipped package named.
+func TestRunBrokenDependency(t *testing.T) {
+	writeModule(t, map[string]string{
+		"broken/broken.go": brokenSource,
+		"app/app.go": `package app
+
+import (
+	"log/slog"
+
+	"example.com/clitest/broken"
+)
+
+type User struct {
+	Password string ` + "`sensitive:\"true\"`" + `
+}
+
+func Run(u User) {
+	_ = broken.Broken()
+	slog.Info("m", "p", u.Password)
+}
+`,
+	})
+
+	for _, tt := range []struct {
+		engine      string
+		findings    int
+		notAnalyzed []string
+	}{
+		// The AST engine still analyzes app with partial type information.
+		{engineAST, 1, nil},
+		{engineSSA, 0, []string{"example.com/clitest/app", "example.com/clitest/broken"}},
+	} {
+		code, stdout, stderr := runCLI(t, "--format=json", "--engine="+tt.engine, "./app")
+		if code != exitLoad {
+			t.Errorf("%s: exit = %d, want %d; stderr=%s", tt.engine, code, exitLoad, stderr)
+			continue
+		}
+		var res jsonResult
+		if err := json.Unmarshal([]byte(stdout), &res); err != nil {
+			t.Fatalf("%s: stdout is not JSON: %v", tt.engine, err)
+		}
+		if len(res.Findings) != tt.findings {
+			t.Errorf("%s: findings = %d, want %d", tt.engine, len(res.Findings), tt.findings)
+		}
+		var loadErrors int
+		var notAnalyzed []string
+		for _, l := range jsonLines(t, []byte(stderr)) {
+			if l["type"] != "warning" {
+				continue
+			}
+			switch l["code"] {
+			case "package_load_error":
+				loadErrors++
+			case "package_not_analyzed":
+				msg, _ := l["message"].(string)
+				notAnalyzed = append(notAnalyzed, strings.Fields(msg)[0])
+			}
+		}
+		if loadErrors == 0 {
+			t.Errorf("%s: expected a package_load_error warning for the dependency", tt.engine)
+		}
+		if !slices.Equal(notAnalyzed, tt.notAnalyzed) {
+			t.Errorf("%s: package_not_analyzed = %v, want %v", tt.engine, notAnalyzed, tt.notAnalyzed)
+		}
+		assertError(t, lastLine(t, stderr), codeLoad, exitLoad)
+	}
 }
 
 func TestRunLoadErrorText(t *testing.T) {
@@ -332,13 +405,18 @@ func TestRunHelpAndVersion(t *testing.T) {
 // --- 7. suggested command construction ------------------------------------
 
 func TestOptionsCommand(t *testing.T) {
-	o := &options{configPath: "my dir/lh.yaml", ssa: true, patterns: []string{"./a/...", "b c"}}
+	o := &options{configPath: "my dir/lh.yaml", engine: engineAST, patterns: []string{"./a/...", "b c"}}
 
-	if got, want := o.command(formatSARIF), `leakhound --format=sarif '--config=my dir/lh.yaml' --ssa ./a/... 'b c'`; got != want {
+	if got, want := o.command(formatSARIF), `leakhound --format=sarif '--config=my dir/lh.yaml' --engine=ast ./a/... 'b c'`; got != want {
 		t.Errorf("command(sarif) = %q, want %q", got, want)
 	}
-	if got, want := o.command(formatText), `leakhound '--config=my dir/lh.yaml' --ssa ./a/... 'b c'`; got != want {
+	if got, want := o.command(formatText), `leakhound '--config=my dir/lh.yaml' --engine=ast ./a/... 'b c'`; got != want {
 		t.Errorf("command(text) = %q, want %q", got, want)
+	}
+	// The default engine is not spelled out.
+	o.engine = engineSSA
+	if got, want := o.command(formatText), `leakhound '--config=my dir/lh.yaml' ./a/... 'b c'`; got != want {
+		t.Errorf("command(text) with the default engine = %q, want %q", got, want)
 	}
 }
 

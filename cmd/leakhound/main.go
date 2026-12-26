@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -50,9 +51,12 @@ Flags:
                                      next_command, error)
                               sarif: SARIF v2.1.0 on stdout
   --config=PATH             Config file (default: .leakhound.yaml if present)
-  --ssa                     Use the SSA-based analyzer (experimental)
-  --single-package          Per-package driver (go vet style; no cross-package
-                            tracking; text and sarif only)
+  --engine=ssa|ast          Analysis engine (default: ssa)
+                              ssa: flow-sensitive SSA data flow
+                              ast: the pre-v1.5.0 default; flow-insensitive
+  --ssa                     Same as --engine=ssa (kept for compatibility)
+  --single-package          Per-package driver (go vet style; ast engine only;
+                            no cross-package tracking; text and sarif only)
   --version                 Print version and exit
   -h, --help                Show this help
 
@@ -67,7 +71,8 @@ Not covered: --single-package, which keeps go vet's codes (0 ok, 1 error,
   2    usage_error    invalid flags or arguments
   3    findings       unsuppressed findings were reported
   4    config_error   config file missing or invalid
-  5    load_error     packages failed to load or matched nothing
+  5    load_error     packages (or dependencies) failed to load, or
+                      patterns matched nothing
   130  interrupted    interrupted by signal
 
 Suppress a finding you have confirmed is safe with //noleak:<RULE_ID> on the
@@ -91,7 +96,7 @@ Run 'leakhound --help' for all flags and exit codes.
 type options struct {
 	format        string
 	configPath    string
-	ssa           bool
+	engine        string
 	singlePackage bool
 	version       bool
 	help          bool
@@ -212,8 +217,14 @@ func wantsJSON(args []string) bool {
 	return false
 }
 
+// Analysis engines (--engine).
+const (
+	engineSSA = "ssa"
+	engineAST = "ast"
+)
+
 // parseArgs parses flags interspersed with package patterns (both
-// `leakhound --ssa ./...` and `leakhound ./... --ssa` work). Unknown flags
+// `leakhound --engine=ast ./...` and `leakhound ./... --engine=ast` work). Unknown flags
 // are usage errors rather than being silently treated as patterns.
 func parseArgs(args []string) (*options, *cliError) {
 	opts := &options{}
@@ -221,7 +232,8 @@ func parseArgs(args []string) (*options, *cliError) {
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&opts.format, "format", formatText, "")
 	fs.StringVar(&opts.configPath, "config", "", "")
-	fs.BoolVar(&opts.ssa, "ssa", false, "")
+	fs.StringVar(&opts.engine, "engine", engineSSA, "")
+	ssaFlag := fs.Bool("ssa", false, "")
 	fs.BoolVar(&opts.singlePackage, "single-package", false, "")
 	fs.BoolVar(&opts.version, "version", false, "")
 
@@ -246,6 +258,8 @@ func parseArgs(args []string) (*options, *cliError) {
 		opts.patterns = append(opts.patterns, remaining[0])
 		rest = remaining[1:]
 	}
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 
 	switch opts.format {
 	case formatText, formatJSON, formatSARIF:
@@ -256,11 +270,27 @@ func parseArgs(args []string) (*options, *cliError) {
 		}
 		return nil, usageError(hint, "unknown output format %q", opts.format)
 	}
+	switch opts.engine {
+	case engineSSA, engineAST:
+	default:
+		hint := "Use one of: --engine=ssa, --engine=ast."
+		if s := suggest(opts.engine, []string{engineSSA, engineAST}); s != "" {
+			hint = fmt.Sprintf("Did you mean --engine=%s? ", s) + hint
+		}
+		return nil, usageError(hint, "unknown engine %q", opts.engine)
+	}
 	if opts.help || opts.version {
 		return opts, nil
 	}
-	if opts.singlePackage && opts.ssa {
-		return nil, usageError("Drop one of the two flags.", "--single-package and --ssa cannot be combined")
+	if *ssaFlag && opts.engine != engineSSA {
+		return nil, usageError("Drop --ssa (it means --engine=ssa).", "--ssa and --engine=%s cannot be combined", opts.engine)
+	}
+	if opts.singlePackage {
+		// The per-package driver runs the AST engine only.
+		if *ssaFlag || (explicit["engine"] && opts.engine == engineSSA) {
+			return nil, usageError("Drop --single-package to use the SSA engine.", "--single-package does not support the ssa engine")
+		}
+		opts.engine = engineAST
 	}
 	if opts.singlePackage && opts.format == formatJSON {
 		return nil, usageError("Use --format=text or --format=sarif with --single-package, or drop --single-package.",
@@ -278,7 +308,7 @@ func parseArgs(args []string) (*options, *cliError) {
 // exercise panic recovery and interruption deterministically.
 var analyzeFunc = analyze
 
-// analyze runs whole-program (AST or SSA) analysis and reports the result.
+// analyze runs whole-program (SSA or AST) analysis and reports the result.
 func analyze(ctx context.Context, opts *options, stdout io.Writer, em emitter) int {
 	workDir, err := os.Getwd()
 	if err != nil {
@@ -331,21 +361,30 @@ func analyze(ctx context.Context, opts *options, stdout io.Writer, em emitter) i
 	// (matches staticcheck/gosec). The run still exits with load_error so a
 	// partial analysis is never mistaken for a clean one.
 	loadErrors := 0
-	for _, pkg := range pkgs {
+	// Count errors in dependencies too: a root that imports a broken
+	// package loads without errors of its own but cannot be fully analyzed.
+	packages.Visit(pkgs, nil, func(pkg *packages.Package) {
 		for _, perr := range pkg.Errors {
 			loadErrors++
 			em.warning("package_load_error", perr.Error())
 		}
-	}
+	})
 
 	allPkgs := flattenWithDeps(pkgs)
 	em.progress(fmt.Sprintf("Analyzing %d package(s)...", len(allPkgs)))
 
 	var findings []detector.Finding
-	if opts.ssa {
-		findings, err = analyzeSSA(allPkgs, pkgCfg.Fset, &cfg)
+	if opts.engine == engineSSA {
+		var skipped []string
+		findings, skipped, err = analyzeSSA(allPkgs, pkgCfg.Fset, &cfg)
 		if err != nil {
 			return fail(em, internalError("%v", err))
+		}
+		for _, path := range skipped {
+			// Counted as a load error above (the package or a dependency
+			// failed to type-check), so the run exits load_error.
+			em.warning("package_not_analyzed", fmt.Sprintf(
+				"%s was not analyzed: it or a dependency does not type-check", path))
 		}
 	} else {
 		world := detector.NewWorldView(pkgCfg.Fset, allPkgs)
@@ -382,7 +421,7 @@ func analyze(ctx context.Context, opts *options, stdout io.Writer, em emitter) i
 	}
 
 	em.note(summaryMessage(reported, suppressed, len(pkgs)), map[string]any{
-		"findings": reported, "suppressed": suppressed, "packages": len(pkgs),
+		"findings": reported, "suppressed": suppressed, "packages": len(pkgs), "engine": opts.engine,
 	})
 
 	if reported > 0 {
@@ -426,8 +465,8 @@ func (o *options) command(format string) string {
 	if o.configPath != "" {
 		parts = append(parts, shellQuote("--config="+o.configPath))
 	}
-	if o.ssa {
-		parts = append(parts, "--ssa")
+	if o.engine == engineAST {
+		parts = append(parts, "--engine="+engineAST)
 	}
 	return strings.Join(parts, " ") + " " + quoteAll(o.patterns)
 }
@@ -504,18 +543,33 @@ func relPath(workDir, path string) string {
 	return path
 }
 
-// analyzeSSA performs SSA-based whole-program analysis.
-func analyzeSSA(allPkgs []*packages.Package, fs *token.FileSet, cfg *config.Config) ([]detector.Finding, error) {
+// analyzeSSA performs SSA-based whole-program analysis. It also returns the
+// paths of the packages it could not analyze: SSA is built only for
+// well-typed packages, and go/packages marks a package ill-typed when any of
+// its dependencies is.
+func analyzeSSA(allPkgs []*packages.Package, fs *token.FileSet, cfg *config.Config) ([]detector.Finding, []string, error) {
 	// GlobalDebug records which expression produced each value, so findings
 	// can be classified and positioned like the default engine's.
 	prog, ssaPkgs := ssautil.AllPackages(allPkgs, gossa.GlobalDebug)
-	// Build packages on this goroutine rather than via prog.Build(), which
-	// fans out to goroutines whose panics cannot be recovered by the caller.
-	for _, p := range prog.AllPackages() {
-		p.Build()
+	var skipped []string
+	for i, p := range ssaPkgs {
+		if p == nil {
+			skipped = append(skipped, allPkgs[i].PkgPath)
+		}
+	}
+	slices.Sort(skipped)
+	// Build only the target packages: the engine reads no other function
+	// bodies (calls into the standard library are judged by signature), and
+	// AllPackages also creates every imported stdlib package. Build on this
+	// goroutine rather than via prog.Build(), which fans out to goroutines
+	// whose panics cannot be recovered by the caller.
+	for _, p := range ssaPkgs {
+		if p != nil {
+			p.Build()
+		}
 	}
 	if len(ssaPkgs) == 0 {
-		return nil, fmt.Errorf("no SSA packages built")
+		return nil, nil, fmt.Errorf("no SSA packages built")
 	}
 
 	analyzer := ssa.NewSSAAnalyzer(prog, fs)
@@ -528,7 +582,7 @@ func analyzeSSA(allPkgs []*packages.Package, fs *token.FileSet, cfg *config.Conf
 	for i, sf := range ssaFindings {
 		findings[i] = detector.Finding{Pos: sf.Pos, Message: sf.Message, RuleID: sf.RuleID}
 	}
-	return findings, nil
+	return findings, skipped, nil
 }
 
 // flattenWithDeps returns the input packages plus all transitively imported

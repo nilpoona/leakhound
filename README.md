@@ -66,13 +66,17 @@ leakhound ./internal/...
 # Per-package mode (legacy, no cross-package tracking — useful for go vet style integrations)
 leakhound --single-package ./...
 
-# SSA mode (experimental, more precise flow analysis)
-leakhound --ssa ./...
+# The pre-v1.5.0 AST engine
+leakhound --engine=ast ./...
 ```
 
 By default leakhound runs in **whole-program mode**, loading the target packages plus their transitive dependencies (`packages.Load` with `NeedDeps`) so it can follow sensitive values across import boundaries. Use `--single-package` to fall back to the per-package driver if you need `go vet`-compatible output.
 
-**SSA mode** (`--ssa`) uses Static Single Assignment form for data flow analysis, providing automatic flow-sensitivity where each variable assignment creates a new value. It detects the same cases as the default analyzer, including cross-package tracking (LH0005/LH0006) and logging libraries configured in `.leakhound.yaml`. Because it is flow-sensitive, it does not report a variable that was reassigned to a safe value, and it also follows values through `fmt.Sprintf`, string concatenation and `logger.With(...)`. Findings use the same rule IDs, positions and messages as the default mode, so `//noleak:` comments and `suppress.rules` apply unchanged.
+**Engines** (`--engine`). Since v1.5.0 the default is the **SSA engine** (`--engine=ssa`). It analyzes Static Single Assignment form, where each assignment creates a new value, so the analysis is flow-sensitive: it does not report a variable that was reassigned to a safe value. It also follows values through `fmt.Sprintf`, `strings.ToUpper`, string concatenation, `interface{}` variables and `logger.With(...)`, and it sees that a function like `redact(u.Password)` returns a clean value.
+
+The **AST engine** (`--engine=ast`) was the default before v1.5.0. Use it if the SSA engine causes a problem, and please [report the problem](https://github.com/nilpoona/leakhound/issues). Both engines report with the same rule IDs, positions and messages wherever they both detect a leak, so `//noleak:` comments and `suppress.rules` apply to either. `--ssa` still works and means `--engine=ssa`.
+
+`--single-package` and the golangci-lint plugin run the AST engine.
 
 #### Output Formats
 `leakhound` supports multiple output formats for different use cases:
@@ -105,7 +109,7 @@ stdout holds only the result document (`{"version": ..., "findings": [{"rule_id"
 | type | Content |
 |------|---------|
 | `note` | Supplementary info, e.g. `{"type":"note","findings":3,"suppressed":1,"packages":2,...}` |
-| `warning` | Not a failure but worth knowing, e.g. a package that failed to load |
+| `warning` | Not a failure on its own but worth knowing: `package_load_error` (a package, or a dependency, failed to load or type-check), `package_not_analyzed` (the SSA engine skipped a package because it or a dependency does not type-check) |
 | `next_command` | A follow-up command, ready to run as-is: `{"type":"next_command","description":...,"command":...}` |
 | `error` | The failure behind a non-zero exit, always the last line: `{"type":"error","code":"findings","exit_code":3,"message":...,"hint":...}` |
 
@@ -121,10 +125,10 @@ Exit codes are grouped by whether re-running without changes can succeed, so CI 
 | 2 | `usage_error` | Invalid flags or arguments |
 | 3 | `findings` | Unsuppressed findings were reported |
 | 4 | `config_error` | Config file missing or invalid |
-| 5 | `load_error` | Packages failed to load or build (results may be incomplete; takes precedence over 3) |
+| 5 | `load_error` | Packages, or their dependencies, failed to load or build (results may be incomplete; takes precedence over 3) |
 | 130 | `interrupted` | Interrupted by SIGINT/SIGTERM |
 
-The contract covers the default whole-program mode (including `--ssa`). `--single-package` delegates to the `go vet`-style driver and keeps its codes: 0 ok, 1 error, 3 findings.
+The contract covers the default whole-program mode with either engine. `--single-package` delegates to the `go vet`-style driver and keeps its codes: 0 ok, 1 error, 3 findings.
 
 **CI: exit 3 when writing SARIF.** Findings make leakhound exit 3 in every format, including `--format=sarif`. If a later step uploads the SARIF file, let exit 3 through so that step still runs, while any other failure still stops the job:
 
@@ -431,18 +435,35 @@ Due to the nature of static analysis, there are the following limitations:
 
 ### Cases that cannot be detected
 ```go
-// ❌ Reassignments (flow-sensitive analysis not implemented)
-password := user.Password  // Sensitive
-password = "safe-value"    // Overwritten
-slog.Info("msg", password) // May still be reported
-
 // ❌ Via reflection
 val := reflect.ValueOf(user).FieldByName("Password")
 slog.Info("msg", "pass", val.Interface())
 
-// ❌ Via an interface
+// ❌ Calls through an interface method are not followed
+type Secreter interface{ Secret() string } // User.Secret returns u.Password
+func logSecret(s Secreter) {
+    slog.Info("msg", "pass", s.Secret())
+}
+```
+
+### AST engine only (`--engine=ast`, `--single-package`, golangci-lint plugin)
+The default SSA engine handles these; the AST engine does not:
+```go
+// ❌ Reassignments: the AST engine is flow-insensitive
+password := user.Password  // Sensitive
+password = "safe-value"    // Overwritten
+slog.Info("msg", password) // Still reported (false positive)
+
+// ❌ Via an interface variable
 var data interface{} = user.Password
-slog.Info("msg", "pass", data)
+slog.Info("msg", "pass", data) // Not reported
+
+// ❌ Transformed into a variable
+s := strings.ToUpper(user.Password)
+slog.Info("msg", "pass", s) // Not reported
+
+// ❌ Attributes bound with logger.With
+logger.With("user", user).Info("msg") // Not reported
 ```
 
 ### Cases that can be detected

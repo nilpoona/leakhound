@@ -10,20 +10,38 @@ import (
 	"testing"
 )
 
-// These tests cover the --ssa and --single-package drivers end to end. Both
-// broke on Go 1.27 with an outdated golang.org/x/tools (the SSA builder
-// panicked; singlechecker failed to load packages) while CI, pinned to the
-// go.mod version, stayed green.
+// These tests cover every driver end to end: the SSA engine (the default,
+// also --engine=ssa and --ssa), --engine=ast and --single-package. The SSA
+// builder and singlechecker both broke on Go 1.27 with an outdated
+// golang.org/x/tools while CI, pinned to the go.mod version, stayed green.
 
-func TestRunSSA(t *testing.T) {
+func TestRunEngines(t *testing.T) {
 	leakyModule(t, "", nil)
 
-	code, stdout, stderr := runCLI(t, "--ssa", "./...")
-	if code != exitFindings {
-		t.Fatalf("exit = %d, want %d; stderr=%s", code, exitFindings, stderr)
-	}
-	if !strings.Contains(stdout, "app.go:11:") || !strings.Contains(stdout, "[LH0004]") {
-		t.Errorf("SSA mode should report the logged field, got stdout=%q", stdout)
+	for _, args := range [][]string{
+		{"./..."}, {"--engine=ssa", "./..."}, {"--ssa", "./..."}, {"--engine=ast", "./..."},
+	} {
+		code, stdout, stderr := runCLI(t, append([]string{"--format=json"}, args...)...)
+		if code != exitFindings {
+			t.Fatalf("%v: exit = %d, want %d; stderr=%s", args, code, exitFindings, stderr)
+		}
+		if !strings.Contains(stdout, `"line": 11`) || !strings.Contains(stdout, `"LH0004"`) {
+			t.Errorf("%v: should report the logged field, got stdout=%s", args, stdout)
+		}
+		// The summary note names the engine that ran.
+		want := engineSSA
+		if slices.Contains(args, "--engine=ast") {
+			want = engineAST
+		}
+		var engine any
+		for _, line := range jsonLines(t, []byte(stderr)) {
+			if line["type"] == "note" && line["engine"] != nil {
+				engine = line["engine"]
+			}
+		}
+		if engine != want {
+			t.Errorf("%v: summary note engine = %v, want %q; stderr=%s", args, engine, want, stderr)
+		}
 	}
 }
 
@@ -58,7 +76,7 @@ func Run(l *mylog.Logger, u User) {
 `,
 	})
 
-	for _, args := range [][]string{{"./..."}, {"--ssa", "./..."}} {
+	for _, args := range [][]string{{"--engine=ast", "./..."}, {"--engine=ssa", "./..."}} {
 		code, stdout, stderr := runCLI(t, args...)
 		if code != exitFindings || !strings.Contains(stdout, "app.go:10:") {
 			t.Errorf("%v: exit = %d, stdout = %q, want exit %d with a finding at app.go:10; stderr=%s",
@@ -67,10 +85,10 @@ func Run(l *mylog.Logger, u User) {
 	}
 }
 
-// TestRunSSAMatchesDefault guards the GlobalDebug wiring in analyzeSSA:
-// with it, --ssa prints the same lines (rule IDs, positions and messages) as
-// the default engine, so suppressions written for one apply to the other.
-func TestRunSSAMatchesDefault(t *testing.T) {
+// TestRunSSAMatchesAST guards the GlobalDebug wiring in analyzeSSA: with it,
+// the SSA engine prints the same lines (rule IDs, positions and messages) as
+// the AST engine, so suppressions written for one apply to the other.
+func TestRunSSAMatchesAST(t *testing.T) {
 	writeModule(t, map[string]string{
 		"secret/secret.go": `package secret
 
@@ -101,14 +119,14 @@ func Run(u secret.User) {
 `,
 	})
 
-	codeAST, ast, _ := runCLI(t, "./...")
-	codeSSA, ssa, stderr := runCLI(t, "--ssa", "./...")
+	codeAST, ast, _ := runCLI(t, "--engine=ast", "./...")
+	codeSSA, ssa, stderr := runCLI(t, "--engine=ssa", "./...")
 	if codeAST != exitFindings || codeSSA != exitFindings {
-		t.Fatalf("exit codes = %d (default), %d (--ssa), want %d; stderr=%s", codeAST, codeSSA, exitFindings, stderr)
+		t.Fatalf("exit codes = %d (ast), %d (ssa), want %d; stderr=%s", codeAST, codeSSA, exitFindings, stderr)
 	}
 	for _, rule := range []string{"[LH0001]", "[LH0002]", "[LH0003]", "[LH0004]", "[LH0005]"} {
 		if !strings.Contains(ssa, rule) {
-			t.Errorf("--ssa output lacks %s:\n%s", rule, ssa)
+			t.Errorf("ssa output lacks %s:\n%s", rule, ssa)
 		}
 	}
 	sortLines := func(s string) []string {
@@ -117,7 +135,7 @@ func Run(u secret.User) {
 		return lines
 	}
 	if a, s := sortLines(ast), sortLines(ssa); !slices.Equal(a, s) {
-		t.Errorf("--ssa output differs from the default engine:\ndefault:\n%s\n--ssa:\n%s", strings.Join(a, "\n"), strings.Join(s, "\n"))
+		t.Errorf("ssa output differs from the ast engine:\nast:\n%s\nssa:\n%s", strings.Join(a, "\n"), strings.Join(s, "\n"))
 	}
 }
 
@@ -161,5 +179,27 @@ func TestSinglePackageMode(t *testing.T) {
 	// singlechecker prints findings to stderr (documented exception).
 	if !strings.Contains(stderr.String(), "app.go:11:") || !strings.Contains(stderr.String(), "[LH0004]") {
 		t.Errorf("missing finding on stderr:\n%s", stderr.String())
+	}
+}
+
+// TestRunSelf analyzes this module, plus its non-stdlib dependencies
+// (golang.org/x/tools, yaml), with each engine. It is the one real-world
+// code base in the tests: a sink-parameter walk that looped on a Phi cycle
+// crashed the SSA engine with a stack overflow here, while every testdata
+// case passed. The module has no sensitive tags, so the result is exit 0.
+func TestRunSelf(t *testing.T) {
+	if testing.Short() {
+		t.Skip("analyzes the whole module; skipped with -short")
+	}
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	for _, engine := range []string{engineSSA, engineAST} {
+		code, stdout, stderr := runCLI(t, "--engine="+engine, "./...")
+		if code != exitOK {
+			t.Errorf("--engine=%s on this module: exit = %d, want %d\nstdout=%s\nstderr=%s", engine, code, exitOK, stdout, stderr)
+		}
 	}
 }

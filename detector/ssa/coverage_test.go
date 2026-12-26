@@ -443,6 +443,16 @@ func f(u User, l *slog.Logger) {
 			want: []string{"5:" + sink, "secret.go:9:" + variable},
 		},
 		{
+			name: "a value held in an interface variable",
+			body: `func f(u User) {
+	var data interface{} = u.Password
+	slog.Info("m", "p", data)
+}
+`,
+			want:       []string{"3:" + variable},
+			astDiffers: "the AST engine does not track a value through an interface-typed variable",
+		},
+		{
 			name: "a nested call whose result the data flow proves clean",
 			body: `func redact(s string) string { return "***" }
 
