@@ -1,0 +1,19 @@
+# Findings that only one engine reports, checked by TestEngineParity
+# (cmd/leakhound/engine_parity_test.go). Every other finding must be
+# identical in the default (AST) engine and --ssa: file, line, column, rule
+# ID and message.
+#
+# Format: <ast|ssa> <file:line:col> <rule> <category>: <reason>
+#   ast / ssa      the engine that reports it
+#   file:line:col  relative to testdata/
+#   category       only "intended" (SSA is right). An "ssa-gap" (SSA misses
+#                  what AST detects) is not allowed: fix the SSA engine.
+#
+# A listed entry that no longer differs fails the test; remove it.
+
+ast src/flowcases/flowcases.go:19:22   LH0001 intended: reassigned to a safe literal; the flow-insensitive AST engine still reports it (pinned there as an accepted false positive)
+ssa src/transforms/transforms.go:23:22 LH0001 intended: fmt.Sprintf of a sensitive field into a variable; the AST engine loses the taint
+ssa src/transforms/transforms.go:28:22 LH0001 intended: strings.ToUpper of a sensitive field into a variable; the AST engine loses the taint
+ssa src/transforms/transforms.go:33:22 LH0001 intended: string concatenation into a variable; the AST engine loses the taint
+ssa src/nestedcall/nestedcall.go:36:2  LH0003 intended: logger.With("u", u).Info(...); the AST engine does not inspect the receiver of a log call
+ssa src/dataflow/dataflow.go:428:20    LH0001 intended: range over a variadic parameter; the AST whole-program driver misses it (the per-package run reports it)
