@@ -82,6 +82,8 @@ func LogGeneric[T any](v T) { slog.Info("m", "v", v) }
 
 func LogTwo(a, b string) { slog.Info("x", "b", b) }
 
+func LogIt(s string) { slog.Info("x", "s", s) }
+
 type Account struct {
 	Token string ` + "`sensitive:\"true\"`" + `
 }
@@ -413,6 +415,32 @@ func f(u User, a secret.Account) {
 `,
 			cfg:  myLogConfig,
 			want: nil,
+		},
+		{
+			// The loops make Phis that refer to themselves (s = s[1:],
+			// l = l.With(...)); tracing them back to the parameter used to
+			// recurse without end and crash with a stack overflow.
+			name: "a parameter reassigned in a loop before it reaches a sink",
+			body: `func trim(s string) {
+	for len(s) > 3 {
+		s = s[1:]
+	}
+	secret.LogIt(s)
+}
+
+func logWith(l *slog.Logger, n int) {
+	for i := 0; i < n; i++ {
+		l = l.With("i", i)
+	}
+	l.Info("m")
+}
+
+func f(u User, l *slog.Logger) {
+	trim(u.Password)
+	logWith(l, 3)
+}
+`,
+			want: []string{"5:" + sink, "secret.go:9:" + variable},
 		},
 		{
 			name: "a nested call whose result the data flow proves clean",
