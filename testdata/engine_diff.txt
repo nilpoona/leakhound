@@ -1,7 +1,7 @@
 # Findings that only one engine reports, checked by TestEngineParity
 # (cmd/leakhound/engine_parity_test.go). Every other finding must be
-# identical in the default (AST) engine and --ssa: file, line, column, rule
-# ID and message.
+# identical in the SSA engine (the default) and --engine=ast: file, line,
+# column, rule ID and message.
 #
 # Format: <ast|ssa> <file:line:col> <rule> <category>: <reason>
 #   ast / ssa      the engine that reports it

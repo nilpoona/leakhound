@@ -11,15 +11,15 @@ import (
 	"testing"
 )
 
-// TestEngineParity runs the default (AST) engine and --ssa over the
+// TestEngineParity runs the SSA engine (the default) and --engine=ast over the
 // project's testdata and requires them to report the same findings: same
 // file, line, column, rule ID and message. Every difference must be listed,
 // with a reason, in testdata/engine_diff.txt; an unlisted difference fails,
 // and so does a listed one that no longer occurs.
 //
-// This is the guard for making SSA the default engine: SSA must not miss
-// what AST detects (no "ssa-gap" entries), and its rule IDs must match so
-// that suppressions and SARIF fingerprints carry over.
+// SSA became the default in v1.5.0 on the condition that it misses nothing
+// AST detects (no "ssa-gap" entries) and keeps its rule IDs, so that
+// suppressions and SARIF fingerprints carry over. This test keeps it so.
 func TestEngineParity(t *testing.T) {
 	if testing.Short() {
 		t.Skip("analyzes all testdata twice; skipped with -short")
@@ -63,10 +63,10 @@ func TestEngineParity(t *testing.T) {
 				t.Setenv("GOPATH", testdata)
 				t.Setenv("GOFLAGS", "")
 			}
-			ast := engineFindings(t, testdata, tg.patterns)
-			ssa := engineFindings(t, testdata, append([]string{"--ssa"}, tg.patterns...))
-			if len(ast) == 0 {
-				t.Fatal("the default engine reported nothing; the target is not being analyzed")
+			ast := engineFindings(t, testdata, append([]string{"--engine=ast"}, tg.patterns...))
+			ssa := engineFindings(t, testdata, append([]string{"--engine=ssa"}, tg.patterns...))
+			if len(ast) == 0 || len(ssa) == 0 {
+				t.Fatalf("an engine reported nothing (ast %d, ssa %d); the target is not being analyzed", len(ast), len(ssa))
 			}
 
 			for _, side := range []struct {

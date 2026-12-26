@@ -634,10 +634,16 @@ func (sa *SSAAnalyzer) analyzeExtract(instr *ssa.Extract) {
 // markSinkParameter traces an SSA value back to see if it originates from a parameter.
 // If so, marks that parameter as a sink.
 func (sa *SSAAnalyzer) markSinkParameter(val ssa.Value) {
-	// Handle nil
-	if val == nil {
+	sa.traceSinkParameter(val, make(map[ssa.Value]bool))
+}
+
+// traceSinkParameter is markSinkParameter's walk. seen stops it on cycles:
+// a variable reassigned in a loop (s = s[1:]) is a Phi that reaches itself.
+func (sa *SSAAnalyzer) traceSinkParameter(val ssa.Value, seen map[ssa.Value]bool) {
+	if val == nil || seen[val] {
 		return
 	}
+	seen[val] = true
 
 	// Direct parameter
 	if param, ok := val.(*ssa.Parameter); ok {
@@ -649,55 +655,55 @@ func (sa *SSAAnalyzer) markSinkParameter(val ssa.Value) {
 	switch v := val.(type) {
 	case *ssa.UnOp:
 		// Dereference or address-of operation
-		sa.markSinkParameter(v.X)
+		sa.traceSinkParameter(v.X, seen)
 	case *ssa.MakeInterface:
 		// Interface conversion
-		sa.markSinkParameter(v.X)
+		sa.traceSinkParameter(v.X, seen)
 	case *ssa.ChangeType:
 		// Type conversion
-		sa.markSinkParameter(v.X)
+		sa.traceSinkParameter(v.X, seen)
 	case *ssa.ChangeInterface:
 		// Interface type change
-		sa.markSinkParameter(v.X)
+		sa.traceSinkParameter(v.X, seen)
 	case *ssa.Convert:
 		// Type conversion
-		sa.markSinkParameter(v.X)
+		sa.traceSinkParameter(v.X, seen)
 	case *ssa.Phi:
 		// Control flow merge - check all edges
 		for _, edge := range v.Edges {
-			sa.markSinkParameter(edge)
+			sa.traceSinkParameter(edge, seen)
 		}
 	case *ssa.Extract:
 		// Extract from tuple - check the tuple
-		sa.markSinkParameter(v.Tuple)
+		sa.traceSinkParameter(v.Tuple, seen)
 	case *ssa.Slice:
 		// Slice operation - check the underlying array/slice
-		sa.markSinkParameter(v.X)
+		sa.traceSinkParameter(v.X, seen)
 	case *ssa.MakeSlice:
 		// Making a slice for variadic arguments - check the operands
 		// Actually, MakeSlice doesn't have operands, the elements are added separately
 		// We need to handle this differently
 	case *ssa.IndexAddr:
 		// Index address - check the array/slice
-		sa.markSinkParameter(v.X)
+		sa.traceSinkParameter(v.X, seen)
 	case *ssa.Index:
 		// Index operation - check the array/slice
-		sa.markSinkParameter(v.X)
+		sa.traceSinkParameter(v.X, seen)
 	case *ssa.Lookup:
 		// Map lookup - check the map
-		sa.markSinkParameter(v.X)
+		sa.traceSinkParameter(v.X, seen)
 	case *ssa.Field:
 		// Field access - check the struct
-		sa.markSinkParameter(v.X)
+		sa.traceSinkParameter(v.X, seen)
 	case *ssa.FieldAddr:
 		// Field address - check the struct pointer
-		sa.markSinkParameter(v.X)
+		sa.traceSinkParameter(v.X, seen)
 	case *ssa.Call:
 		// A value wrapper (slog.String(k, param)) forwards its arguments.
 		// An analyzed callee is handled through its own sink parameters.
 		if sa.isValueWrapperCall(v) && !sa.isAnalyzed(v.Call.StaticCallee()) {
 			for _, arg := range v.Call.Args {
-				sa.markSinkParameter(arg)
+				sa.traceSinkParameter(arg, seen)
 			}
 		}
 	}

@@ -10,7 +10,7 @@ import (
 )
 
 // knownFlags lists the long flag names, for "did you mean" suggestions.
-var knownFlags = []string{"format", "config", "ssa", "single-package", "version", "help"}
+var knownFlags = []string{"format", "config", "engine", "ssa", "single-package", "version", "help"}
 
 // flagError turns a flag package error into a usage_error. For an unknown
 // flag it suggests the closest known flag, but never applies the correction
