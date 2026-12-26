@@ -19,6 +19,7 @@ func Test(t *testing.T) {
 		"flowcases",
 		"containers",
 		"transforms",
+		"nestedcall",
 	}
 
 	for _, pattern := range patterns {

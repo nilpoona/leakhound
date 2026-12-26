@@ -105,6 +105,53 @@ func (ld *LogDetector) IsLogCallWithInfo(call *ast.CallExpr, info *types.Info) b
 	return false
 }
 
+// IsValueWrapperCall reports whether call embeds its arguments into the log
+// output as-is, so an argument that is a whole struct with sensitive fields
+// is effectively logged entirely. This covers:
+//   - type conversions such as any(u)
+//   - log/slog functions and methods (slog.Any, slog.Group, logger.With, ...)
+//   - fmt functions (fmt.Sprintf("%+v", u) renders every field)
+//   - functions and methods of logging packages configured in .leakhound.yaml
+//     (e.g. zap.Any)
+//
+// Any other call (an accessor such as GetPassword(u), a user helper, ...)
+// produces a new value: what gets logged is its return value, which the
+// return-value analysis tracks (LH0002 / LH0005), not the struct passed in.
+func (ld *LogDetector) IsValueWrapperCall(call *ast.CallExpr, info *types.Info) bool {
+	if info == nil {
+		return false
+	}
+	if tv, ok := info.Types[call.Fun]; ok && tv.IsType() {
+		return true
+	}
+	var ident *ast.Ident
+	switch fun := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		ident = fun.Sel
+	case *ast.Ident:
+		ident = fun
+	default:
+		return false
+	}
+	fn, ok := info.Uses[ident].(*types.Func)
+	if !ok || fn.Pkg() == nil {
+		return false
+	}
+	switch path := fn.Pkg().Path(); path {
+	case "log/slog", "fmt":
+		return true
+	default:
+		if ld.config != nil {
+			for _, target := range ld.config.Targets {
+				if target.Package == path {
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
 // Helper functions for method name checking
 
 func isSlogStyleMethod(name string) bool {
