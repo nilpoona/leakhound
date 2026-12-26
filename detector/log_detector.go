@@ -66,28 +66,35 @@ func (ld *LogDetector) IsLogCallWithInfo(call *ast.CallExpr, info *types.Info) b
 		return false
 	}
 
-	pkgPath := pkg.Path()
-	funcName := sel.Sel.Name
+	return IsLogFunc(fn, ld.config)
+}
 
-	// Check for slog package calls
-	if pkgPath == "log/slog" {
+// IsLogFunc reports whether fn is a logging function or method: the
+// built-in log/slog, log and fmt output functions, *slog.Logger / *log.Logger
+// methods, and the functions and methods of targets configured in
+// .leakhound.yaml (cfg may be nil). It works on type information alone, so
+// both the AST and the SSA engines use it and agree on what a log call is.
+func IsLogFunc(fn *types.Func, cfg *config.Config) bool {
+	if fn == nil || fn.Pkg() == nil {
+		return false
+	}
+	pkgPath := fn.Pkg().Path()
+	funcName := fn.Name()
+
+	switch pkgPath {
+	case "log/slog":
 		return isSlogStyleMethod(funcName)
-	}
-
-	// Check for log package calls
-	if pkgPath == "log" {
+	case "log":
 		return isLogStyleMethod(funcName)
-	}
-
-	// Check for fmt package calls
-	if pkgPath == "fmt" {
+	case "fmt":
 		return isFmtStyleMethod(funcName)
 	}
 
-	// Check if this is a method on *slog.Logger type
+	// A method's package is the package declaring it, so *slog.Logger and
+	// *log.Logger methods are already matched above. The receiver check is
+	// kept as a safeguard.
 	if sig, ok := fn.Type().(*types.Signature); ok {
-		recv := sig.Recv()
-		if recv != nil {
+		if recv := sig.Recv(); recv != nil {
 			if isSlogLoggerType(recv.Type()) && isSlogStyleMethod(funcName) {
 				return true
 			}
@@ -97,11 +104,9 @@ func (ld *LogDetector) IsLogCallWithInfo(call *ast.CallExpr, info *types.Info) b
 		}
 	}
 
-	// Check custom targets from configuration
-	if ld.config != nil {
-		return ld.isCustomLogCall(pkgPath, funcName, fn)
+	if cfg != nil {
+		return isCustomLogFunc(cfg, pkgPath, funcName, fn)
 	}
-
 	return false
 }
 
@@ -134,15 +139,27 @@ func (ld *LogDetector) IsValueWrapperCall(call *ast.CallExpr, info *types.Info) 
 		return false
 	}
 	fn, ok := info.Uses[ident].(*types.Func)
-	if !ok || fn.Pkg() == nil {
+	if !ok {
+		return false
+	}
+	return IsValueWrapperFunc(fn, ld.config)
+}
+
+// IsValueWrapperFunc reports whether fn embeds its arguments into the log
+// output as-is (log/slog and fmt functions and methods, and anything in a
+// package configured as a target in .leakhound.yaml; cfg may be nil). Type
+// conversions are wrappers too, but they are not functions: callers handle
+// them separately.
+func IsValueWrapperFunc(fn *types.Func, cfg *config.Config) bool {
+	if fn == nil || fn.Pkg() == nil {
 		return false
 	}
 	switch path := fn.Pkg().Path(); path {
 	case "log/slog", "fmt":
 		return true
 	default:
-		if ld.config != nil {
-			for _, target := range ld.config.Targets {
+		if cfg != nil {
+			for _, target := range cfg.Targets {
 				if target.Package == path {
 					return true
 				}
@@ -229,9 +246,9 @@ func isLogLoggerType(t types.Type) bool {
 	return pkg.Path() == "log"
 }
 
-// isCustomLogCall checks if the call matches any custom target configuration
-func (ld *LogDetector) isCustomLogCall(pkgPath, funcName string, fn *types.Func) bool {
-	for _, target := range ld.config.Targets {
+// isCustomLogFunc checks if fn matches any custom target configuration
+func isCustomLogFunc(cfg *config.Config, pkgPath, funcName string, fn *types.Func) bool {
+	for _, target := range cfg.Targets {
 		if target.Package != pkgPath {
 			continue
 		}
@@ -253,7 +270,7 @@ func (ld *LogDetector) isCustomLogCall(pkgPath, funcName string, fn *types.Func)
 		}
 
 		for _, method := range target.Methods {
-			if ld.isMatchingReceiverType(recv.Type(), pkgPath, method.Receiver) {
+			if isMatchingReceiverType(recv.Type(), pkgPath, method.Receiver) {
 				if slices.Contains(method.Names, funcName) {
 					return true
 				}
@@ -265,7 +282,7 @@ func (ld *LogDetector) isCustomLogCall(pkgPath, funcName string, fn *types.Func)
 }
 
 // isMatchingReceiverType checks if the receiver type matches the configured receiver
-func (ld *LogDetector) isMatchingReceiverType(t types.Type, pkgPath, configReceiver string) bool {
+func isMatchingReceiverType(t types.Type, pkgPath, configReceiver string) bool {
 	// configReceiver can be "*Logger" or "Logger"
 	isPointer := false
 	typeName := configReceiver

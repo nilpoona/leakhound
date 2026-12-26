@@ -138,6 +138,15 @@ func checkStructForSensitiveFields(pass *analysis.Pass, named *types.Named, visi
 	return false
 }
 
+// TypeContainsSensitiveStruct reports whether typ is, or contains through
+// pointers, slices, arrays, channels, maps and named types, a struct with a
+// sensitive:"true" field (directly or through an embedded struct). It
+// returns the struct's name. It needs type information only, so the SSA
+// engine shares it with the AST engine.
+func TypeContainsSensitiveStruct(typ types.Type) (string, bool) {
+	return typeContainsSensitiveStruct(nil, typ, make(map[string]bool))
+}
+
 // typeContainsSensitiveStruct unwraps container types (pointer, slice, array,
 // map, chan) and reports whether any element/key/value type is a named struct
 // carrying sensitive fields. It returns the offending struct's type name for
