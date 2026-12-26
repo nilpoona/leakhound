@@ -19,8 +19,12 @@ type Reporter struct {
 	version string // Tool version
 }
 
-// Version of leakhound (exported for backward compatibility and build-time injection)
-var Version = "0.0.8"
+// Version of leakhound, reported by --version and in SARIF tool metadata.
+// Release builds inject it via GoReleaser ldflags
+// (-X github.com/nilpoona/leakhound/reporter/sarif.Version=...); builds via
+// `go install ...@vX.Y.Z` fill it from the module build info (see
+// cmd/leakhound/version.go). "dev" means neither applied.
+var Version = "dev"
 
 // NewReporter creates a SARIF reporter
 func NewReporter(pass *analysis.Pass, writer io.Writer, workDir string) *Reporter {

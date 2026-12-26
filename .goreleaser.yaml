@@ -3,6 +3,11 @@ version: 2
 builds:
   - main: ./cmd/leakhound
     binary: leakhound
+    # Inject the release version shown by --version and recorded in SARIF
+    # output. GoReleaser's default ldflags target main.version, which
+    # leakhound does not use.
+    ldflags:
+      - -s -w -X github.com/nilpoona/leakhound/reporter/sarif.Version={{.Version}}
     goos:
       - linux
       - darwin
@@ -12,11 +17,11 @@ builds:
       - arm64
 
 archives:
-  - format: tar.gz
+  - formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
 
 checksum:
   name_template: 'checksums.txt'

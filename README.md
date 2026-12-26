@@ -23,8 +23,10 @@ data leaks in logs.
 ## Installation
 ### As a CLI tool
 ```bash
-go install github.com/nilpoona/leakhound@latest
+go install github.com/nilpoona/leakhound/cmd/leakhound@latest
 ```
+
+Prebuilt binaries for Linux, macOS and Windows are also attached to each [GitHub release](https://github.com/nilpoona/leakhound/releases). Check the installed version with `leakhound --version`.
 
 ## Usage
 ### 1. Tag sensitive fields
