@@ -301,7 +301,7 @@ Sometimes a specific finding is intentional or already handled upstream. leakhou
 
 ### Inline comment suppression
 
-Place a `//noleak:RULE_ID` directive on the **same line** as the flagged statement, or on the **immediately preceding line**:
+Place a `//noleak:RULE_ID` directive on the **same line** as the flagged statement, or on the **immediately preceding line**. For a call that spans several lines, the directive may go above the call (or on its first line) even though the finding is reported at the argument further down. A directive on the preceding line must be alone on its line: a trailing directive belongs to the code on its own line, not to the next statement. A directive above an `if` or `for` statement does not reach the calls inside its body:
 
 ```go
 // Same-line suppression
