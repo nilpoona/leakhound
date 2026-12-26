@@ -342,7 +342,7 @@ func analyze(ctx context.Context, opts *options, stdout io.Writer, em emitter) i
 
 	var findings []detector.Finding
 	if opts.ssa {
-		findings, err = analyzeSSA(allPkgs, pkgCfg.Fset)
+		findings, err = analyzeSSA(allPkgs, pkgCfg.Fset, &cfg)
 		if err != nil {
 			return fail(em, internalError("%v", err))
 		}
@@ -504,7 +504,7 @@ func relPath(workDir, path string) string {
 }
 
 // analyzeSSA performs SSA-based whole-program analysis.
-func analyzeSSA(allPkgs []*packages.Package, fs *token.FileSet) ([]detector.Finding, error) {
+func analyzeSSA(allPkgs []*packages.Package, fs *token.FileSet, cfg *config.Config) ([]detector.Finding, error) {
 	prog, ssaPkgs := ssautil.AllPackages(allPkgs, 0)
 	// Build packages on this goroutine rather than via prog.Build(), which
 	// fans out to goroutines whose panics cannot be recovered by the caller.
@@ -516,6 +516,8 @@ func analyzeSSA(allPkgs []*packages.Package, fs *token.FileSet) ([]detector.Find
 	}
 
 	analyzer := ssa.NewSSAAnalyzer(prog, fs)
+	analyzer.SetConfig(cfg)
+	analyzer.SetTargetPackages(ssaPkgs)
 	analyzer.Analyze()
 
 	ssaFindings := analyzer.GetFindings()

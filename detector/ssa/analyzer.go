@@ -3,9 +3,12 @@ package ssa
 import (
 	"go/token"
 	"go/types"
+	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/nilpoona/leakhound/detector"
 )
 
 // Analyze performs SSA-based data flow analysis to track sensitive values.
@@ -13,6 +16,7 @@ import (
 func (sa *SSAAnalyzer) Analyze() {
 	// Phase 1: Collect sensitive fields from struct definitions
 	sa.collectSensitiveFields()
+	sa.funcs = sa.collectFunctions()
 
 	// Phase 2: Iterative data flow analysis
 	// Repeat analysis until no new sensitive values or sink parameters are discovered
@@ -22,12 +26,8 @@ func (sa *SSAAnalyzer) Analyze() {
 		prevSinkCount := len(sa.sinkParams)
 
 		// Analyze all functions in the program
-		for _, pkg := range sa.prog.AllPackages() {
-			for _, member := range pkg.Members {
-				if fn, ok := member.(*ssa.Function); ok {
-					sa.analyzeFunction(fn)
-				}
-			}
+		for _, fn := range sa.funcs {
+			sa.analyzeFunction(fn)
 		}
 
 		// Check if we discovered new sensitive values or sink parameters
@@ -46,6 +46,137 @@ func (sa *SSAAnalyzer) Analyze() {
 	// Phase 4: Detect LH0006 violations (sensitive args to sink parameters in cross-package calls)
 	// This must happen after all sink parameters have been identified
 	sa.detectCrossPackageSinkViolations()
+}
+
+// collectFunctions returns every function with a body in the target
+// packages (see SetTargetPackages; all packages when unset): package-level
+// functions, methods and the closures nested in them (pkg.Members alone
+// holds only package-level functions). The order is fixed (by package path,
+// then position, then name) so the analysis and its findings are
+// deterministic.
+func (sa *SSAAnalyzer) collectFunctions() []*ssa.Function {
+	seen := make(map[*ssa.Function]bool)
+	var funcs []*ssa.Function
+	var add func(fn *ssa.Function)
+	add = func(fn *ssa.Function) {
+		if fn == nil || seen[fn] {
+			return
+		}
+		seen[fn] = true
+		if fn.Blocks != nil {
+			funcs = append(funcs, fn)
+		}
+		for _, anon := range fn.AnonFuncs {
+			add(anon)
+		}
+	}
+	for _, pkg := range sa.prog.AllPackages() {
+		if sa.targets != nil && !sa.targets[pkg] {
+			continue
+		}
+		for _, member := range pkg.Members {
+			switch m := member.(type) {
+			case *ssa.Function:
+				add(m)
+			case *ssa.Type:
+				// Methods declared on T and *T in this package
+				for _, typ := range []types.Type{m.Type(), types.NewPointer(m.Type())} {
+					mset := sa.prog.MethodSets.MethodSet(typ)
+					for i := 0; i < mset.Len(); i++ {
+						fn := sa.prog.MethodValue(mset.At(i))
+						if fn != nil && fn.Synthetic == "" && fn.Pkg == pkg {
+							add(fn)
+						}
+					}
+				}
+			}
+		}
+	}
+	// Synthetic functions the target code calls (instance wrappers of
+	// generic functions, bound-method and interface thunks) forward to a
+	// real function. Analyze those that wrap target code, so taint flows
+	// through them into the real body and back; ones wrapping code outside
+	// the targets (cmp.Or, slices.Clone) are treated like any other
+	// unanalyzed callee.
+	for i := 0; i < len(funcs); i++ {
+		for _, block := range funcs[i].Blocks {
+			for _, instr := range block.Instrs {
+				call, ok := instr.(*ssa.Call)
+				if !ok {
+					continue
+				}
+				if callee := call.Call.StaticCallee(); callee != nil && callee.Synthetic != "" && sa.wrapsTarget(callee) {
+					add(callee)
+				}
+			}
+		}
+	}
+	sort.Slice(funcs, func(i, j int) bool {
+		a, b := funcs[i], funcs[j]
+		if pa, pb := funcPkgPath(a), funcPkgPath(b); pa != pb {
+			return pa < pb
+		}
+		if a.Pos() != b.Pos() {
+			return a.Pos() < b.Pos()
+		}
+		return a.String() < b.String()
+	})
+	sa.funcSet = seen
+	for fn := range seen {
+		if fn.Blocks == nil {
+			delete(seen, fn)
+		}
+	}
+	return funcs
+}
+
+// wrapsTarget reports whether a synthetic function forwards to code in the
+// target packages.
+func (sa *SSAAnalyzer) wrapsTarget(fn *ssa.Function) bool {
+	if fn.Blocks == nil {
+		return false
+	}
+	pkg := funcPackage(fn)
+	if pkg == nil {
+		return false
+	}
+	return sa.targets == nil || sa.targets[pkg]
+}
+
+// funcPackage returns the package fn belongs to. Synthetic instantiation
+// wrappers of generic functions have no package of their own; they belong to
+// their origin's.
+func funcPackage(fn *ssa.Function) *ssa.Package {
+	if fn.Pkg != nil {
+		return fn.Pkg
+	}
+	if origin := fn.Origin(); origin != nil {
+		return origin.Pkg
+	}
+	return nil
+}
+
+// crossPkgCallee returns the callee's package path when a value returned by
+// callee into caller crosses a package boundary (reported as LH0005 if it
+// is logged), and "" otherwise. A whole struct handed back (a configured
+// mylog.Field("u", u)) is still the struct being logged: LH0003, not LH0005.
+func crossPkgCallee(caller, callee *ssa.Function, returned *SensitiveSource) string {
+	if returned.WholeStruct {
+		return ""
+	}
+	callerPkg, calleePkg := funcPackage(caller), funcPackage(callee)
+	if callerPkg == nil || calleePkg == nil || callerPkg == calleePkg {
+		return ""
+	}
+	return calleePkg.Pkg.Path()
+}
+
+// funcPkgPath is the package path used to order functions.
+func funcPkgPath(fn *ssa.Function) string {
+	if pkg := funcPackage(fn); pkg != nil {
+		return pkg.Pkg.Path()
+	}
+	return ""
 }
 
 // collectSensitiveFields scans all types in the program for sensitive:"true" tags.
@@ -121,6 +252,18 @@ func (sa *SSAAnalyzer) analyzeInstruction(instr ssa.Instruction) {
 	case *ssa.MakeInterface:
 		// Interface conversion
 		sa.analyzeMakeInterface(instr)
+	case *ssa.ChangeType:
+		sa.propagate(instr, instr.X)
+	case *ssa.Convert:
+		sa.propagate(instr, instr.X)
+	case *ssa.ChangeInterface:
+		sa.propagate(instr, instr.X)
+	case *ssa.BinOp:
+		// String concatenation ("pw=" + u.Password) keeps the value
+		if instr.Op == token.ADD {
+			sa.propagate(instr, instr.X)
+			sa.propagate(instr, instr.Y)
+		}
 	case *ssa.Alloc:
 		// Memory allocation (local variables, arrays)
 		sa.analyzeAlloc(instr)
@@ -209,10 +352,39 @@ func (sa *SSAAnalyzer) analyzeUnOp(instr *ssa.UnOp) {
 
 // analyzeMakeInterface handles interface conversions.
 // If the underlying value is sensitive, the interface is also sensitive.
+//
+// Every argument of fmt, log and slog output functions (and of slog.Any,
+// zap.Any, ...) is an interface, so this is also where a whole struct with
+// sensitive fields (or a container of them) becomes a tracked value: it is
+// reported as LH0003 if it reaches a log call, like in the AST engine.
 func (sa *SSAAnalyzer) analyzeMakeInterface(instr *ssa.MakeInterface) {
 	if source := sa.GetSource(instr.X); source != nil {
 		// Wrapped value is sensitive, so the interface is also sensitive
 		sa.MarkSensitive(instr, source)
+		return
+	}
+	if sa.IsSensitive(instr) {
+		return
+	}
+	if name, ok := detector.TypeContainsSensitiveStruct(instr.X.Type()); ok {
+		sa.MarkSensitive(instr, &SensitiveSource{
+			TypeName:    name,
+			Pos:         instr.X.Pos(),
+			FlowPath:    []string{"whole-struct"},
+			WholeStruct: true,
+		})
+	}
+}
+
+// isAnalyzed reports whether fn's body is part of the analysis.
+func (sa *SSAAnalyzer) isAnalyzed(fn *ssa.Function) bool {
+	return sa.funcSet[fn]
+}
+
+// propagate marks dst sensitive when src is (type conversions and the like).
+func (sa *SSAAnalyzer) propagate(dst, src ssa.Value) {
+	if source := sa.GetSource(src); source != nil && !sa.IsSensitive(dst) {
+		sa.MarkSensitive(dst, source)
 	}
 }
 
@@ -270,9 +442,19 @@ func (sa *SSAAnalyzer) analyzeCall(instr *ssa.Call) {
 
 			if source := sa.GetSource(arg); source != nil {
 				// Found sensitive data being logged!
-				message := "sensitive field \"" + source.TypeName + "." + source.FieldName +
-					"\" is logged and should not be logged"
-				sa.addFinding(instr.Pos(), message, "sensitive-field", source)
+				switch {
+				case source.CrossPkgCallee != "":
+					message := "cross-package function call returns " + source.describe() +
+						" (callee in \"" + source.CrossPkgCallee + "\")"
+					sa.addFinding(instr.Pos(), message, RuleIDCrossPkgSensitiveReturn, source)
+				case source.WholeStruct:
+					message := "logged value contains type '" + source.TypeName +
+						"' with sensitive fields and should not be logged entirely"
+					sa.addFinding(instr.Pos(), message, RuleIDSensitiveStruct, source)
+				default:
+					message := source.describe() + " is logged and should not be logged"
+					sa.addFinding(instr.Pos(), message, RuleIDSensitiveField, source)
+				}
 			}
 		}
 
@@ -280,6 +462,22 @@ func (sa *SSAAnalyzer) analyzeCall(instr *ssa.Call) {
 		// This handles variadic arguments and other indirect flows
 		sa.markSinkParametersViaReferrers(instr)
 
+		return
+	}
+
+	// A value wrapper (slog.String, slog.Any, fmt.Sprintf, ...) returns its
+	// arguments embedded in a new value: the result is as sensitive as the
+	// arguments. This applies only when its body is not analyzed (stdlib, a
+	// configured logging library outside the module); a configured package
+	// in the user's own module is analyzed through its bodies like any other
+	// code, so Redact(u.Password) returning "***" is not sensitive.
+	if sa.isValueWrapperCall(instr) && !sa.isAnalyzed(instr.Call.StaticCallee()) {
+		for _, arg := range instr.Call.Args {
+			if source := sa.GetSource(arg); source != nil {
+				sa.propagate(instr, arg)
+				break
+			}
+		}
 		return
 	}
 
@@ -291,36 +489,35 @@ func (sa *SSAAnalyzer) analyzeCall(instr *ssa.Call) {
 		return
 	}
 
-	// Check if the callee returns sensitive data
-	if sa.sensitiveFuncs[callee] {
-		// The return value is sensitive
-		// Mark the call instruction result as sensitive
-		// TODO: For now, use a generic source; we should track which return position
-		source := &SensitiveSource{
-			FieldName: "return value",
-			TypeName:  callee.Name(),
-			Pos:       instr.Pos(),
-			FlowPath:  []string{"function-return"},
+	// A callee whose body is not analyzed (standard library, packages
+	// outside the targets): assume a value derived from a sensitive field
+	// stays sensitive (strings.ToUpper(u.Password)), like the AST engine.
+	// A whole struct passed in is not assumed to come back out
+	// (json.Marshal(u), DisplayName(u)): what gets logged is a new value.
+	if !sa.isAnalyzed(callee) {
+		for _, arg := range instr.Call.Args {
+			if source := sa.GetSource(arg); source != nil && !source.WholeStruct {
+				sa.propagate(instr, arg)
+				break
+			}
 		}
-		sa.MarkSensitive(instr, source)
-
-		// Determine if this is a cross-package call for proper rule ID
-		caller := instr.Parent()
-		if caller.Pkg != nil && callee.Pkg != nil && caller.Pkg != callee.Pkg {
-			// Cross-package call - this is LH0005
-			ruleID := RuleIDCrossPkgSensitiveReturn
-			message := "cross-package function call returns sensitive field \"" + source.FieldName +
-				"\" (callee in \"" + callee.Pkg.Pkg.Path() + "\")"
-			sa.addFinding(instr.Pos(), message, ruleID, source)
-		}
-	}
-
-	// Only propagate arguments to parameters for same-package functions (we have their SSA bodies)
-	if callee.Pkg == nil || callee.Pkg != sa.prog.Package(callee.Pkg.Pkg) {
-		// External package or builtin - skip parameter propagation
-		// Note: LH0006 detection happens in a separate phase after all sinks are identified
 		return
 	}
+
+	// Check if the callee returns sensitive data: the call result carries
+	// the returned value's source. A cross-package return is marked so that
+	// it is reported as LH0005 if (and only if) it reaches a log call.
+	if returned := sa.sensitiveFuncs[callee]; returned != nil && !sa.IsSensitive(instr) {
+		source := *returned
+		source.Pos = instr.Pos()
+		source.FlowPath = append(append([]string(nil), returned.FlowPath...), "function-return")
+		source.CrossPkgCallee = crossPkgCallee(instr.Parent(), callee, returned)
+		sa.MarkSensitive(instr, &source)
+	}
+
+	// The callee is analyzed (checked above), so propagate into its body.
+	// LH0006 detection happens in a separate phase after all sinks are
+	// identified.
 
 	// Propagate sensitivity from arguments to parameters for same-package functions
 	for i, arg := range instr.Call.Args {
@@ -358,8 +555,8 @@ func (sa *SSAAnalyzer) analyzeReturn(instr *ssa.Return) {
 
 	// For single-value returns, use the simple map
 	if len(instr.Results) == 1 {
-		if source := sa.GetSource(instr.Results[0]); source != nil {
-			sa.sensitiveFuncs[fn] = true
+		if source := sa.GetSource(instr.Results[0]); source != nil && sa.sensitiveFuncs[fn] == nil {
+			sa.sensitiveFuncs[fn] = source
 		}
 		return
 	}
@@ -407,9 +604,11 @@ func (sa *SSAAnalyzer) analyzeExtract(instr *ssa.Extract) {
 
 		// Check if this specific return position is sensitive
 		key := sensitiveReturnKey{function: callee, index: instr.Index}
-		if source, found := sa.sensitiveFuncPos[key]; found {
+		if returned, found := sa.sensitiveFuncPos[key]; found && !sa.IsSensitive(instr) {
 			// This return position is sensitive
-			sa.MarkSensitive(instr, source)
+			source := *returned
+			source.CrossPkgCallee = crossPkgCallee(instr.Parent(), callee, returned)
+			sa.MarkSensitive(instr, &source)
 		}
 	}
 }
@@ -475,6 +674,14 @@ func (sa *SSAAnalyzer) markSinkParameter(val ssa.Value) {
 	case *ssa.FieldAddr:
 		// Field address - check the struct pointer
 		sa.markSinkParameter(v.X)
+	case *ssa.Call:
+		// A value wrapper (slog.String(k, param)) forwards its arguments.
+		// An analyzed callee is handled through its own sink parameters.
+		if sa.isValueWrapperCall(v) && !sa.isAnalyzed(v.Call.StaticCallee()) {
+			for _, arg := range v.Call.Args {
+				sa.markSinkParameter(arg)
+			}
+		}
 	}
 	// For other types (alloc, calls, etc.), we can't trace back to a parameter
 }
@@ -587,60 +794,53 @@ func (sa *SSAAnalyzer) propagateThroughCalls() {
 // This must run after all sink parameters have been identified.
 func (sa *SSAAnalyzer) detectCrossPackageSinkViolations() {
 	// Scan all functions in the program
-	for _, pkg := range sa.prog.AllPackages() {
-		for _, member := range pkg.Members {
-			fn, ok := member.(*ssa.Function)
-			if !ok || fn.Blocks == nil {
-				continue
-			}
+	for _, fn := range sa.funcs {
+		// Scan all call instructions in this function
+		for _, block := range fn.Blocks {
+			for _, instr := range block.Instrs {
+				call, ok := instr.(*ssa.Call)
+				if !ok {
+					continue
+				}
 
-			// Scan all call instructions in this function
-			for _, block := range fn.Blocks {
-				for _, instr := range block.Instrs {
-					call, ok := instr.(*ssa.Call)
-					if !ok {
+				// Get the called function
+				callee := call.Call.StaticCallee()
+				if callee == nil || funcPackage(callee) == nil {
+					continue
+				}
+
+				// Check if this is a cross-package call
+				callerPkg := funcPackage(call.Parent())
+				if callerPkg == nil || callerPkg == funcPackage(callee) {
+					// Same package or no package info - skip
+					continue
+				}
+
+				// This is a cross-package call
+				// Check each argument for sensitivity + sink combination
+				for i, arg := range call.Call.Args {
+					source := sa.GetSource(arg)
+					if source == nil {
+						// Argument is not sensitive
 						continue
 					}
 
-					// Get the called function
-					callee := call.Call.StaticCallee()
-					if callee == nil || callee.Pkg == nil {
+					// Check if the corresponding parameter is a sink
+					if i >= len(callee.Params) {
+						continue
+					}
+					param := callee.Params[i]
+					if !sa.sinkParams[param] {
+						// Parameter is not a sink
 						continue
 					}
 
-					// Check if this is a cross-package call
-					caller := call.Parent()
-					if caller.Pkg == nil || caller.Pkg == callee.Pkg {
-						// Same package or no package info - skip
-						continue
-					}
-
-					// This is a cross-package call
-					// Check each argument for sensitivity + sink combination
-					for i, arg := range call.Call.Args {
-						source := sa.GetSource(arg)
-						if source == nil {
-							// Argument is not sensitive
-							continue
-						}
-
-						// Check if the corresponding parameter is a sink
-						if i >= len(callee.Params) {
-							continue
-						}
-						param := callee.Params[i]
-						if !sa.sinkParams[param] {
-							// Parameter is not a sink
-							continue
-						}
-
-						// Found LH0006: sensitive argument passed to sink parameter
-						ruleID := RuleIDCrossPkgSensitiveSink
-						message := "sensitive field \"" + source.TypeName + "." + source.FieldName +
-							"\" is passed to sink parameter in cross-package function (callee in \"" +
-							callee.Pkg.Pkg.Path() + "\")"
-						sa.addFinding(arg.Pos(), message, ruleID, source)
-					}
+					// Found LH0006: sensitive argument passed to sink parameter
+					ruleID := RuleIDCrossPkgSensitiveSink
+					message := source.describe() +
+						" is passed to sink parameter in cross-package function (callee in \"" +
+						funcPackage(callee).Pkg.Path() + "\")"
+					sa.addFinding(arg.Pos(), message, ruleID, source)
 				}
 			}
 		}

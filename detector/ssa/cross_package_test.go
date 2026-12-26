@@ -110,29 +110,26 @@ func main() {
 
 	findings := analyzer.GetFindings()
 
-	// We expect 2 findings:
-	// 1. LH0005 at the cross-package call site (pkga.GetPassword)
-	// 2. sensitive-field at the log call site (slog.Info)
-	if len(findings) != 2 {
-		t.Errorf("Expected 2 findings, got %d", len(findings))
+	// We expect exactly 1 finding: LH0005 where the returned value reaches
+	// the log call. Calling GetPassword alone is not a leak, and one leak
+	// gets one finding (no extra sensitive-field finding at the log call).
+	if len(findings) != 1 {
+		t.Errorf("Expected 1 finding, got %d", len(findings))
 		for i, f := range findings {
 			t.Logf("Finding %d: %s (rule: %s)", i, f.Message, f.RuleID)
 		}
 		return
 	}
 
-	// Check that we have both rule IDs
-	ruleIDs := make(map[string]bool)
-	for _, f := range findings {
-		ruleIDs[f.RuleID] = true
-		t.Logf("Found: rule=%s, message=%s", f.RuleID, f.Message)
+	f := findings[0]
+	if f.RuleID != "cross-pkg-sensitive-return" {
+		t.Errorf("Expected LH0005 (cross-pkg-sensitive-return), got %q", f.RuleID)
 	}
-
-	if !ruleIDs["cross-pkg-sensitive-return"] {
-		t.Error("Expected to find LH0005 (cross-pkg-sensitive-return)")
+	if want := `cross-package function call returns sensitive field "User.Password" (callee in "testpkg/pkga")`; f.Message != want {
+		t.Errorf("message = %q, want %q", f.Message, want)
 	}
-	if !ruleIDs["sensitive-field"] {
-		t.Error("Expected to find sensitive-field at log call")
+	if line := pkgs[0].Fset.Position(f.Pos).Line; line != 11 {
+		t.Errorf("finding at line %d, want 11 (the slog.Info call)", line)
 	}
 
 	t.Log("✅ Successfully detected cross-package sensitive return with LH0005!")

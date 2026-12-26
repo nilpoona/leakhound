@@ -2,13 +2,18 @@ package ssa
 
 import (
 	"go/token"
+	"go/types"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/nilpoona/leakhound/config"
+	"github.com/nilpoona/leakhound/detector"
 )
 
 // Rule ID constants for SSA-based findings
 const (
 	RuleIDSensitiveField          = "sensitive-field"
+	RuleIDSensitiveStruct         = "sensitive-struct"
 	RuleIDCrossPkgSensitiveReturn = "cross-pkg-sensitive-return"
 	RuleIDCrossPkgSensitiveSink   = "cross-pkg-sensitive-sink"
 )
@@ -24,6 +29,22 @@ type SensitiveSource struct {
 	Pos token.Pos
 	// FlowPath tracks how the sensitive data flows through the program
 	FlowPath []string
+	// WholeStruct is true when the value is an entire struct (or a container
+	// of structs) with sensitive fields rather than one sensitive field.
+	// FieldName is empty and TypeName names the struct.
+	WholeStruct bool
+	// CrossPkgCallee is the package path of the cross-package function whose
+	// return value carries the data (empty otherwise). Such a value reaching
+	// a log call is reported as LH0005.
+	CrossPkgCallee string
+}
+
+// describe renders the source for finding messages.
+func (s *SensitiveSource) describe() string {
+	if s.WholeStruct {
+		return "type '" + s.TypeName + "' with sensitive fields"
+	}
+	return "sensitive field \"" + s.TypeName + "." + s.FieldName + "\""
 }
 
 // SSAAnalyzer performs data flow analysis using SSA representation.
@@ -42,8 +63,9 @@ type SSAAnalyzer struct {
 	// This is shared with the AST-based FieldCollector
 	sensitiveFields map[sensitiveField]bool
 
-	// sensitiveFuncs tracks functions that return sensitive data
-	sensitiveFuncs map[*ssa.Function]bool
+	// sensitiveFuncs tracks functions that return sensitive data, with the
+	// source of the returned value (single-value returns)
+	sensitiveFuncs map[*ssa.Function]*SensitiveSource
 
 	// sensitiveFuncPos tracks specific return positions for multi-value returns
 	// Key: sensitiveReturnKey{function, index}
@@ -60,6 +82,41 @@ type SSAAnalyzer struct {
 
 	// fset is the file set for position information
 	fset *token.FileSet
+
+	// config holds custom logging targets from .leakhound.yaml (may be nil)
+	config *config.Config
+
+	// targets restricts which packages' functions are analyzed (nil: all)
+	targets map[*ssa.Package]bool
+
+	// funcSet holds the functions in funcs, for isAnalyzed
+	funcSet map[*ssa.Function]bool
+
+	// funcs is every function with a body, in a deterministic order
+	// (package-level functions, methods and closures); built by Analyze.
+	funcs []*ssa.Function
+}
+
+// SetTargetPackages restricts the analysis to the functions of pkgs. The
+// whole-program driver passes the packages it selected (the user's code and
+// its non-standard-library dependencies): ssautil.AllPackages also builds
+// every imported standard-library package, and analyzing those only makes
+// their parameters look like sinks (fmt.Printf forwards to a log call).
+// Without it, every package with function bodies is analyzed.
+func (sa *SSAAnalyzer) SetTargetPackages(pkgs []*ssa.Package) {
+	sa.targets = make(map[*ssa.Package]bool, len(pkgs))
+	for _, p := range pkgs {
+		if p != nil {
+			sa.targets[p] = true
+		}
+	}
+}
+
+// SetConfig sets the .leakhound.yaml configuration, so custom logging
+// targets are detected the same way as in the AST engine. Call it before
+// Analyze.
+func (sa *SSAAnalyzer) SetConfig(cfg *config.Config) {
+	sa.config = cfg
 }
 
 // sensitiveField represents a struct field marked as sensitive.
@@ -81,7 +138,7 @@ func NewSSAAnalyzer(prog *ssa.Program, fset *token.FileSet) *SSAAnalyzer {
 		prog:             prog,
 		sensitiveValues:  make(map[ssa.Value]*SensitiveSource),
 		sensitiveFields:  make(map[sensitiveField]bool),
-		sensitiveFuncs:   make(map[*ssa.Function]bool),
+		sensitiveFuncs:   make(map[*ssa.Function]*SensitiveSource),
 		sensitiveFuncPos: make(map[sensitiveReturnKey]*SensitiveSource),
 		sinkParams:       make(map[*ssa.Parameter]bool),
 		findings:         make([]*Finding, 0),
@@ -100,8 +157,14 @@ func (sa *SSAAnalyzer) GetSource(val ssa.Value) *SensitiveSource {
 	return sa.sensitiveValues[val]
 }
 
-// MarkSensitive marks an SSA value as sensitive with the given source.
+// MarkSensitive marks an SSA value as sensitive with the given source. The
+// first source wins: a value reached from several places (a parameter with
+// several call sites) keeps one source, so the convergence iterations do not
+// report the same leak again under a different rule ID.
 func (sa *SSAAnalyzer) MarkSensitive(val ssa.Value, source *SensitiveSource) {
+	if _, ok := sa.sensitiveValues[val]; ok {
+		return
+	}
 	sa.sensitiveValues[val] = source
 }
 
@@ -123,12 +186,13 @@ func (sa *SSAAnalyzer) GetFindings() []*Finding {
 	return sa.findings
 }
 
-// addFinding adds a new finding to the results.
-// Duplicate findings (same position and rule ID) are not added.
+// addFinding adds a new finding to the results. A position is reported at
+// most once: one leak gets one finding, whatever rule a later iteration
+// would pick.
 func (sa *SSAAnalyzer) addFinding(pos token.Pos, message, ruleID string, source *SensitiveSource) {
 	// Check for duplicate
 	for _, existing := range sa.findings {
-		if existing.Pos == pos && existing.RuleID == ruleID {
+		if existing.Pos == pos {
 			// Already reported this finding
 			return
 		}
@@ -176,31 +240,28 @@ func (sa *SSAAnalyzer) DebugLogCallsCount() int {
 	return count
 }
 
-// isLogCall checks if an SSA call is to a logging function (exposed for debugging).
+// isLogCall checks if an SSA call is to a logging function. It uses the same
+// type-based classification as the AST engine (detector.IsLogFunc).
 func (sa *SSAAnalyzer) isLogCall(call *ssa.Call) bool {
+	return detector.IsLogFunc(calleeFunc(call), sa.config)
+}
+
+// isValueWrapperCall reports whether call passes its arguments into the log
+// output as-is (slog.String, slog.Any, fmt.Sprintf, configured target
+// packages, ...), mirroring detector.IsValueWrapperFunc.
+func (sa *SSAAnalyzer) isValueWrapperCall(call *ssa.Call) bool {
+	return detector.IsValueWrapperFunc(calleeFunc(call), sa.config)
+}
+
+// calleeFunc returns the statically known callee's *types.Func, or nil for
+// dynamic calls and synthetic functions.
+func calleeFunc(call *ssa.Call) *types.Func {
 	callee := call.Call.StaticCallee()
 	if callee == nil {
-		return false
+		return nil
 	}
-	if callee.Pkg == nil {
-		return false
+	if fn, ok := callee.Object().(*types.Func); ok {
+		return fn
 	}
-	pkgPath := callee.Pkg.Pkg.Path()
-	funcName := callee.Name()
-
-	if pkgPath == "log/slog" {
-		return funcName == "Info" || funcName == "Debug" || funcName == "Warn" ||
-			funcName == "Error" || funcName == "InfoContext" || funcName == "DebugContext" ||
-			funcName == "WarnContext" || funcName == "ErrorContext"
-	}
-	if pkgPath == "log" {
-		return funcName == "Print" || funcName == "Printf" || funcName == "Println" ||
-			funcName == "Fatal" || funcName == "Fatalf" || funcName == "Fatalln" ||
-			funcName == "Panic" || funcName == "Panicf" || funcName == "Panicln"
-	}
-	if pkgPath == "fmt" {
-		return funcName == "Print" || funcName == "Printf" || funcName == "Println" ||
-			funcName == "Sprint" || funcName == "Sprintf" || funcName == "Sprintln"
-	}
-	return false
+	return nil
 }

@@ -26,6 +26,46 @@ func TestRunSSA(t *testing.T) {
 	}
 }
 
+// TestRunSSAUsesConfig guards the config wiring into the SSA engine: a
+// logging target declared only in .leakhound.yaml must be detected by --ssa,
+// as it is by the default engine.
+func TestRunSSAUsesConfig(t *testing.T) {
+	writeModule(t, map[string]string{
+		"mylog/mylog.go": `package mylog
+
+type Logger struct{}
+
+func (l *Logger) Info(msg string, args ...any) {}
+`,
+		"app/app.go": `package app
+
+import "example.com/clitest/mylog"
+
+type User struct {
+	Password string ` + "`sensitive:\"true\"`" + `
+}
+
+func Run(l *mylog.Logger, u User) {
+	l.Info("m", "p", u.Password)
+}
+`,
+		".leakhound.yaml": `targets:
+  - package: "example.com/clitest/mylog"
+    methods:
+      - receiver: "*Logger"
+        names: ["Info"]
+`,
+	})
+
+	for _, args := range [][]string{{"./..."}, {"--ssa", "./..."}} {
+		code, stdout, stderr := runCLI(t, args...)
+		if code != exitFindings || !strings.Contains(stdout, "app.go:10:") {
+			t.Errorf("%v: exit = %d, stdout = %q, want exit %d with a finding at app.go:10; stderr=%s",
+				args, code, stdout, exitFindings, stderr)
+		}
+	}
+}
+
 // buildBinary builds leakhound once per test binary run. --single-package
 // hands control to singlechecker.Main, which calls os.Exit, so it can only be
 // exercised as a subprocess.
